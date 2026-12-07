@@ -130,16 +130,16 @@ export class ChatView implements TuiView {
     badge: string;
   }> = [
     {
-      id: "thread",
-      label: "thread (Padrão)",
-      desc: "Persistente Web (Delta ~1KB, salva na conta Qwen)",
-      badge: theme.cyan("[thread]"),
-    },
-    {
       id: "thread-temp",
-      label: "thread-temp",
+      label: "thread-temp (Padrão)",
       desc: "Efêmero Rápido (Delta ~1KB, não salva no site)",
       badge: theme.green("[thread-temp]"),
+    },
+    {
+      id: "thread",
+      label: "thread",
+      desc: "Persistente Web (Delta ~1KB, salva na conta Qwen)",
+      badge: theme.cyan("[thread]"),
     },
     {
       id: "stateless-temp",
@@ -154,7 +154,7 @@ export class ChatView implements TuiView {
       badge: theme.lavender("[stateless]"),
     },
   ];
-  private selectedChatMode: "thread" | "thread-temp" | "stateless" | "stateless-temp" = "thread";
+  private selectedChatMode: "thread" | "thread-temp" | "stateless" | "stateless-temp" = "thread-temp";
   private isModeModalOpen = false;
   private modeSelectedIndex = 0;
   private isGenerating = false;
@@ -1064,7 +1064,7 @@ export class ChatView implements TuiView {
         const isCurrent = m.id === this.selectedChatMode;
         const pointer = isSel ? theme.cyan("▸ ") : "  ";
         const radio = isCurrent ? theme.green(glyphs.radioOn) : theme.muted(glyphs.radioOff);
-        const line = `${pointer}${radio} ${pad(m.badge, 17)} ${pad(m.label, 17)} • ${m.desc}`;
+        const line = `${pointer}${radio} ${pad(m.badge, 17)} ${pad(m.label, 21)} • ${m.desc}`;
         modalLines.push(isSel ? theme.bgSelected(line) : line);
       }
       modalLines.push("");

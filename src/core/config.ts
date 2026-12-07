@@ -42,11 +42,11 @@ const envSchema = z
     // tokens regardless of this flag (buildCompletionHeaders). Set true
     // to inject them everywhere (legacy behavior).
     QWEN_SEND_BX_UA: z.string().default("false"),
-    // Conversation mode: "thread" (default) reuses the upstream Qwen chat via
-    // parent_id and sends the thread-native delta; "temp" creates a NEW Qwen
-    // temp chat (chat_mode:"local") for every request and sends the full
-    // history inline (OpenAI standard). Temp chats are ephemeral and never
-    // appear in the account's chat list (live-probed).
+    // Conversation mode: "thread-temp" (default) reuses the upstream Qwen
+    // chat via parent_id inside ephemeral local chats (chat_mode:"local");
+    // "thread" persists chats in the Qwen account's web history
+    // (chat_mode:"normal"); "stateless" / "stateless-temp" send full history
+    // inline on every request (OpenAI standard).
     QWEN_CHAT_MODE: z
       .enum([
         "thread",
@@ -58,7 +58,7 @@ const envSchema = z
         "stateless-temp",
         "stateles-temp",
       ])
-      .default("thread"),
+      .default("thread-temp"),
     PLAYWRIGHT_HEADLESS: z.string().default("true"),
     PLAYWRIGHT_BROWSER: z
       .enum(["chromium", "chrome", "edge"])
@@ -419,8 +419,8 @@ export type Config = typeof config;
 
 /**
  * Conversation modes:
- * - "thread": thread-native delta (~1KB), saved in Qwen account sidebar (default)
- * - "thread-temp" (alias "temp-thread"): thread-native delta (~1KB), ephemeral local chat (not saved)
+ * - "thread-temp" (alias "temp-thread"): thread-native delta (~1KB), ephemeral local chat (not saved) (default)
+ * - "thread": thread-native delta (~1KB), saved in Qwen account sidebar
  * - "stateless": full history re-sent every turn (OpenAI standard), saved in Qwen account sidebar
  * - "stateless-temp" (alias "temp"): full history re-sent every turn (OpenAI standard), ephemeral local chat (not saved)
  */
@@ -447,7 +447,7 @@ export function isStatelessChatMode(mode?: string | null): boolean {
 }
 
 export function isLocalChatMode(mode?: string | null): boolean {
-  if (!mode) return false;
+  if (!mode) return true;
   const m = mode.trim().toLowerCase().replace(/_/g, "-");
   return (
     m === "stateless-temp" ||
@@ -461,7 +461,7 @@ export function isLocalChatMode(mode?: string | null): boolean {
 export function normalizeChatMode(
   mode?: string | null,
 ): "thread" | "thread-temp" | "stateless" | "stateless-temp" {
-  if (!mode) return "thread";
+  if (!mode) return "thread-temp";
   const m = mode.trim().toLowerCase().replace(/_/g, "-");
   if (m === "stateless-temp" || m === "stateles-temp" || m === "temp") {
     return "stateless-temp";
@@ -469,10 +469,13 @@ export function normalizeChatMode(
   if (m === "stateless" || m === "stateles") {
     return "stateless";
   }
+  if (m === "thread") {
+    return "thread";
+  }
   if (m === "thread-temp" || m === "temp-thread") {
     return "thread-temp";
   }
-  return "thread";
+  return "thread-temp";
 }
 
 export function setRuntimeChatMode(
@@ -489,9 +492,9 @@ export function getRuntimeChatMode(): "thread" | "thread-temp" | "stateless" | "
 
 export function cycleNextChatMode(): "thread" | "thread-temp" | "stateless" | "stateless-temp" {
   const current = getRuntimeChatMode();
-  const order: Array<"thread" | "thread-temp" | "stateless-temp" | "stateless"> = [
-    "thread",
+  const order: Array<"thread-temp" | "thread" | "stateless-temp" | "stateless"> = [
     "thread-temp",
+    "thread",
     "stateless-temp",
     "stateless",
   ];

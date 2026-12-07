@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { config } from "../core/config.ts";
+import { config, isLocalChatMode, normalizeChatMode } from "../core/config.ts";
 import { ContextLengthExceededError } from "../core/errors.ts";
 import {
   assertPromptWithinLimits,
@@ -54,6 +54,15 @@ test("config exposes only Playwright/thread-native current auth and context sett
   // exceed Qwen Web output token limits and get truncated mid-call. Env-tunable
   // via MAX_TOOL_CALLS_PER_TURN; 0 disables the cap.
   assert.equal(config.retry.maxToolCallsPerTurn, 6);
+  // Conversation mode default: thread-temp (ephemeral local delta threads)
+  if (!process.env.QWEN_CHAT_MODE) {
+    assert.equal(config.qwen.chatMode, "thread-temp");
+  }
+  assert.equal(normalizeChatMode(undefined), "thread-temp");
+  assert.equal(normalizeChatMode("unknown-mode"), "thread-temp");
+  assert.equal(isLocalChatMode(undefined), true);
+  assert.equal(isLocalChatMode("thread"), false);
+  assert.equal(isLocalChatMode("thread-temp"), true);
 });
 
 test("config keeps Qwen anti-bot static config limited to bx-v fallback and web version", () => {

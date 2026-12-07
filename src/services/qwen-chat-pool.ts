@@ -24,7 +24,7 @@ async function createQwenChatSession(
   headers: Record<string, string>,
   model: string,
   accountId?: string,
-  chatMode: ChatMode = "thread",
+  chatMode: ChatMode = "thread-temp",
   captchaRecoveryAttempts = 1,
 ): Promise<string> {
   if (isAuthMockEnabled()) {
@@ -134,7 +134,7 @@ async function createQwenChatSession(
  */
 export function buildChatNewBody(
   model: string,
-  chatMode: ChatMode = "thread",
+  chatMode: ChatMode = "thread-temp",
 ): Record<string, unknown> {
   return {
     chatId: "",
@@ -257,7 +257,7 @@ export async function acquireNewQwenChatSession(
   headers: Record<string, string>,
   model: string,
   accountId?: string,
-  chatMode: ChatMode = "thread",
+  chatMode: ChatMode = "thread-temp",
 ): Promise<{ chatId: string; leasedFromPool: boolean }> {
   if (isQwenChatPoolEnabled() && !isStatelessChatMode(chatMode)) {
     const key = chatPoolKey(accountId, model);
@@ -292,7 +292,7 @@ export async function acquireNewQwenChatSession(
     model,
     chatId: created,
   });
-  if (isQwenChatPoolEnabled() && chatMode !== "temp") {
+  if (isQwenChatPoolEnabled() && !isStatelessChatMode(chatMode)) {
     void scheduleQwenChatPoolRefill(headers, model, accountId);
   }
   return { chatId: created, leasedFromPool: false };

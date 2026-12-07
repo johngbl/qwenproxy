@@ -48,8 +48,8 @@ test("temp mode: buildFinalContext never reuses a thread and always sends the fu
   );
 });
 
-test("buildChatNewBody: thread → normal, stateless → normal, thread-temp → local, stateless-temp → local", () => {
-  assert.equal(buildChatNewBody("qwen3.7-plus").chat_mode, "normal");
+test("buildChatNewBody: default → local (thread-temp), thread → normal, stateless → normal, thread-temp → local, stateless-temp → local", () => {
+  assert.equal(buildChatNewBody("qwen3.7-plus").chat_mode, "local");
   assert.equal(buildChatNewBody("qwen3.7-plus", "thread").chat_mode, "normal");
   assert.equal(buildChatNewBody("qwen3.7-plus", "stateless").chat_mode, "normal");
   assert.equal(buildChatNewBody("qwen3.7-plus", "stateless-temp").chat_mode, "local");
@@ -158,7 +158,7 @@ test("temp mode header: completions payload uses chat_mode:local, no parent, ful
   }
 });
 
-test("default thread mode: completions payload uses chat_mode:normal", async () => {
+test("default thread-temp mode: completions payload uses chat_mode:local", async () => {
   const mock = installCompletionCapture();
   try {
     const res = await app.fetch(
@@ -168,6 +168,35 @@ test("default thread mode: completions payload uses chat_mode:normal", async () 
         body: JSON.stringify({
           model: "qwen3.6-plus",
           messages: [{ role: "user", content: "hello" }],
+          stream: true,
+        }),
+      }),
+    );
+
+    assert.strictEqual(res.status, 200);
+    await res.text();
+
+    assert.strictEqual(mock.completionCalls(), 1);
+    const body = JSON.parse(mock.body());
+    assert.equal(body.chat_mode, "local", "default thread-temp mode must send chat_mode:local");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("thread mode header: completions payload uses chat_mode:normal", async () => {
+  const mock = installCompletionCapture();
+  try {
+    const res = await app.fetch(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-qwenproxy-chat-mode": "thread",
+        },
+        body: JSON.stringify({
+          model: "qwen3.6-plus",
+          messages: [{ role: "user", content: "hello thread" }],
           stream: true,
         }),
       }),

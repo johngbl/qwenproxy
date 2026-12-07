@@ -26,6 +26,7 @@ test("TUI Settings: loads defaults when settings file does not exist", () => {
     assert.equal(settings.lastTab, 1);
     assert.equal(settings.chat?.model, "qwen3.8-max");
     assert.equal(settings.chat?.effort, "high");
+    assert.equal(settings.chat?.mode, "thread-temp");
     assert.equal(settings.logs?.filter, "all");
   } finally {
     if (backup !== null) {

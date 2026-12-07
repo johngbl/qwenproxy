@@ -267,7 +267,7 @@ export async function streamChatCompletions(
 
   let resp: Response;
   try {
-    const chatMode = options.chatMode ?? "temp-thread";
+    const chatMode = options.chatMode ?? "thread-temp";
     resp = await fetch(`http://${host}:${port}/v1/chat/completions`, {
       method: "POST",
       headers: {

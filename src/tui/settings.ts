@@ -24,7 +24,7 @@ const defaultSettings: TuiSettings = {
   chat: {
     model: "qwen3.8-max",
     effort: "high",
-    mode: "thread",
+    mode: "thread-temp",
   },
   logs: {
     filter: "all",

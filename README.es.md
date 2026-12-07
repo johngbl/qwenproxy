@@ -32,7 +32,7 @@ Si **QwenProxy** te resulta útil a ti o a tu equipo y deseas apoyar el desarrol
 ## 🚀 Características Principales
 
 - **Compatibilidad Nativa con OpenAI y Anthropic** — `/v1/chat/completions`, `/v1/models`, `/v1/messages` (**Anthropic Messages API nativa** para **Claude Code CLI** y SDK oficial), `/v1/messages/count_tokens`, **OpenAI Responses API** (`/v1/responses`) y `/v1/completions` (adaptador heredado).
-- **Matriz Completa de 4 Modos de Conversación** — `thread` (predeterminado persistente), `thread-temp` (delta ~1KB efímero, recomendado para agentes), `stateless-temp` (estándar oficial OpenAI, efímero) y `stateless` (estándar oficial OpenAI, guardado en la cuenta web).
+- **Matriz Completa de 4 Modos de Conversación** — `thread-temp` (predeterminado, delta ~1KB efímero, recomendado para agentes), `thread` (delta ~1KB persistente en la cuenta), `stateless-temp` (estándar oficial OpenAI, efímero) y `stateless` (estándar oficial OpenAI, guardado en la cuenta web).
 - **Control Dinámico de Modos en Tiempo Real** — Cambia el modo global de la API al instante mediante la TUI (tecla `M` en estado o `F4` en Chat) o a través del endpoint `/v1/chat/mode`, sin reiniciar el proxy.
 - **Dashboard TUI Completo en Terminal (`qpx`)** — Interfaz visual con soporte completo para ratón (hover, clic, arrastrar y scroll), selectores verticales de modelos y modos, y título de ventana nativo `QwenProxy`.
 - **Importación de Cuentas por Lotes (`B`)** — Pega decenas de cuentas a la vez (`email:contraseña`, formato `.env`, tabulación o barra vertical). Cifrado en reposo en una única transacción SQLite (<10ms) con deduplicación y conteo en tiempo real.
@@ -85,9 +85,9 @@ QwenProxy ofrece una matriz completa de **4 modos de operación**, permitiendo b
 
 | Modo | Estrategia de Envío | Modo Upstream Qwen | ¿Se Guarda en la Web? | Caso de Uso Recomendado |
 | :--- | :--- | :--- | :---: | :--- |
-| **`thread-temp`** ⭐ | **Delta (~1KB)** | `chat_mode: "local"` | ❌ No (Cero basura) | **El mejor para el trabajo diario.** Recomendado para Claude Code, Codex, OpenCode y Cursor. Máxima velocidad, TTFB ultrabajo y sin saturar tu historial en `chat.qwen.ai`. |
+| **`thread-temp`** *(Predeterminado)* ⭐ | **Delta (~1KB)** | `chat_mode: "local"` | ❌ No (Cero basura) | **El mejor para el trabajo diario.** Recomendado para Claude Code, Codex, OpenCode y Cursor. Máxima velocidad, TTFB ultrabajo y sin saturar tu historial en `chat.qwen.ai`. |
 | **`stateless-temp`** | **Historial Completo** | `chat_mode: "local"` | ❌ No (Cero basura) | **Estándar Oficial de APIs (OpenAI/Anthropic).** Reenvía todo el historial en cada turno. Ideal si tu cliente edita, poda o reorganiza mensajes pasados durante la sesión. |
-| **`thread`** *(Predeterminado)* | **Delta (~1KB)** | `chat_mode: "normal"` | ✅ Sí (Guardado en la web) | Perfecto si deseas revisar o continuar la conversación más tarde desde el móvil o navegador en la web oficial de Qwen. |
+| **`thread`** | **Delta (~1KB)** | `chat_mode: "normal"` | ✅ Sí (Guardado en la web) | Perfecto si deseas revisar o continuar la conversación más tarde desde el móvil o navegador en la web oficial de Qwen. |
 | **`stateless`** | **Historial Completo** | `chat_mode: "normal"` | ✅ Sí (Guardado en la web) | Reenvía el historial completo en cada turno y mantiene guardadas todas las conversaciones en tu cuenta de Qwen. |
 
 ### Cómo cambiar de modo:
@@ -109,7 +109,7 @@ QwenProxy ofrece una matriz completa de **4 modos de operación**, permitiendo b
    Envía la cabecera `X-QwenProxy-Chat-Mode: thread-temp` (o `stateless-temp`, `thread`, `stateless`).
 4. **En el archivo `.env` (Valor de Arranque):**
    ```env
-   QWEN_CHAT_MODE=thread
+   QWEN_CHAT_MODE=thread-temp
    ```
 
 ---

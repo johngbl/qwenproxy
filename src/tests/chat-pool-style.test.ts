@@ -16,7 +16,8 @@ test("buildChatNewBody matches the captured real client payload (chatId, no titl
   // Everything else stays identical to the captured payload.
   assert.deepEqual(body.models, ["qwen3.8-max"]);
   assert.equal(body.chat_type, "t2t");
-  assert.equal(body.chat_mode, "normal");
+  assert.equal(body.chat_mode, "local");
+  assert.equal(buildChatNewBody("qwen3.8-max", "thread").chat_mode, "normal");
   assert.equal(body.project_id, "");
   assert.equal(typeof body.timestamp, "number");
 });

@@ -148,7 +148,7 @@ test("TUI Proxy Client: maskAccountIdentifier masks emails and IDs for privacy",
 test("TUI StatusView: exposes shortcuts, displays global API mode, and cycles mode with 'm'", async () => {
   const { setRuntimeChatMode, getRuntimeChatMode } = await import("../core/config.ts");
   const initialMode = getRuntimeChatMode();
-  setRuntimeChatMode("thread");
+  setRuntimeChatMode("thread-temp");
 
   try {
     const view = new StatusView();
@@ -164,14 +164,14 @@ test("TUI StatusView: exposes shortcuts, displays global API mode, and cycles mo
     assert.ok(lines.length > 0);
     let fullText = stripAnsi(lines.join("\n"));
     assert.ok(fullText.includes("Modo API:"));
-    assert.ok(fullText.includes("[thread]"));
+    assert.ok(fullText.includes("[thread-temp]"));
 
-    // Press 'm' to cycle to thread-temp
+    // Press 'm' to cycle to thread
     await view.handleKey({ name: "m", ctrl: false, shift: false, meta: false });
-    assert.equal(getRuntimeChatMode(), "thread-temp");
+    assert.equal(getRuntimeChatMode(), "thread");
     lines = view.render(80, 24);
     fullText = stripAnsi(lines.join("\n"));
-    assert.ok(fullText.includes("[thread-temp]"));
+    assert.ok(fullText.includes("[thread]"));
 
     // Press 'm' again to cycle to stateless-temp
     await view.handleKey({ name: "m", ctrl: false, shift: false, meta: false });
@@ -403,98 +403,112 @@ test("TUI ChatView: selects model and its reasoning effort (F2/F3 and mouse)", a
   assert.ok(render.includes("Effort: Low (Fast)"));
 });
 test("TUI ChatView: selects chat mode via F4 shortcut and mouse click", async () => {
+  const { setRuntimeChatMode, getRuntimeChatMode } = await import("../core/config.ts");
+  const initialMode = getRuntimeChatMode();
   resetTuiSettingsCacheForTests();
   const p = getTuiSettingsPath();
-  if (fs.existsSync(p)) fs.unlinkSync(p);
-  resetTuiSettingsCacheForTests();
-  const view = new ChatView();
-  await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
-  let render = view.render(80, 24).join("\n");
-  assert.ok(render.includes("Selecionar Modo de Conversa"));
-  assert.ok(render.includes("thread-temp"));
-  assert.ok(render.includes("stateless-temp"));
-  assert.ok(render.includes("stateless"));
-  assert.ok(render.includes("thread (Padrão)"));
+  const backup = fs.existsSync(p) ? fs.readFileSync(p, "utf-8") : null;
+  try {
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+    resetTuiSettingsCacheForTests();
+    setRuntimeChatMode("thread-temp");
+    const view = new ChatView();
+    await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
+    let render = view.render(80, 24).join("\n");
+    assert.ok(render.includes("Selecionar Modo de Conversa"));
+    assert.ok(render.includes("thread-temp (Padrão)"));
+    assert.ok(render.includes("stateless-temp"));
+    assert.ok(render.includes("stateless"));
+    assert.ok(render.includes("thread"));
 
-  // 2. Navigate down and select thread-temp with Enter
-  await view.handleKey({ name: "down", ctrl: false, shift: false, meta: false });
-  await view.handleKey({ name: "return", ctrl: false, shift: false, meta: false });
-  assert.equal((view as any).selectedChatMode, "thread-temp");
+    // 2. Navigate down and select thread with Enter
+    await view.handleKey({ name: "down", ctrl: false, shift: false, meta: false });
+    await view.handleKey({ name: "return", ctrl: false, shift: false, meta: false });
+    assert.equal((view as any).selectedChatMode, "thread");
 
-  // Verify header displays the updated mode
-  render = view.render(80, 24).join("\n");
-  assert.ok(render.includes("Modo: thread-temp"));
+    // Verify header displays the updated mode
+    render = view.render(80, 24).join("\n");
+    assert.ok(render.includes("Modo: thread"));
 
-  // 3. Test mouse hover and selection on all 4 mode rows (options start at row 12)
-  // Row 12 is thread (index 0)
-  await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
-  assert.equal((view as any).isModeModalOpen, true);
-  await view.handleKey({
-    name: "hover",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "hover", col: 15, row: 12 },
-  });
-  assert.equal((view as any).modeSelectedIndex, 0);
+    // 3. Test mouse hover and selection on all 4 mode rows (options start at row 12)
+    // Row 12 is thread-temp (index 0)
+    await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
+    assert.equal((view as any).isModeModalOpen, true);
+    await view.handleKey({
+      name: "hover",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "hover", col: 15, row: 12 },
+    });
+    assert.equal((view as any).modeSelectedIndex, 0);
 
-  // Row 13 is thread-temp (index 1)
-  await view.handleKey({
-    name: "hover",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "hover", col: 15, row: 13 },
-  });
-  assert.equal((view as any).modeSelectedIndex, 1);
+    // Row 13 is thread (index 1)
+    await view.handleKey({
+      name: "hover",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "hover", col: 15, row: 13 },
+    });
+    assert.equal((view as any).modeSelectedIndex, 1);
 
-  // Row 14 is stateless-temp (index 2)
-  await view.handleKey({
-    name: "hover",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "hover", col: 15, row: 14 },
-  });
-  assert.equal((view as any).modeSelectedIndex, 2);
+    // Row 14 is stateless-temp (index 2)
+    await view.handleKey({
+      name: "hover",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "hover", col: 15, row: 14 },
+    });
+    assert.equal((view as any).modeSelectedIndex, 2);
 
-  // Row 15 is stateless (index 3)
-  await view.handleKey({
-    name: "hover",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "hover", col: 15, row: 15 },
-  });
-  assert.equal((view as any).modeSelectedIndex, 3);
+    // Row 15 is stateless (index 3)
+    await view.handleKey({
+      name: "hover",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "hover", col: 15, row: 15 },
+    });
+    assert.equal((view as any).modeSelectedIndex, 3);
 
-  // Click on Row 14 selects stateless-temp
-  await view.handleKey({
-    name: "click",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "click", button: "left", col: 15, row: 14 },
-  });
-  assert.equal((view as any).isModeModalOpen, false);
-  assert.equal((view as any).selectedChatMode, "stateless-temp");
+    // Click on Row 14 selects stateless-temp
+    await view.handleKey({
+      name: "click",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "click", button: "left", col: 15, row: 14 },
+    });
+    assert.equal((view as any).isModeModalOpen, false);
+    assert.equal((view as any).selectedChatMode, "stateless-temp");
 
-  // Re-open with F4 and click on Row 12 selects thread
-  await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
-  await view.handleKey({
-    name: "click",
-    ctrl: false,
-    shift: false,
-    meta: false,
-    mouse: { type: "click", button: "left", col: 15, row: 12 },
-  });
-  assert.equal((view as any).isModeModalOpen, false);
-  assert.equal((view as any).selectedChatMode, "thread");
-  // 4. Cancel with Escape
-  await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
-  assert.equal((view as any).isModeModalOpen, true);
-  await view.handleKey({ name: "escape", ctrl: false, shift: false, meta: false });
-  assert.equal((view as any).isModeModalOpen, false);
+    // Re-open with F4 and click on Row 12 selects thread-temp
+    await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
+    await view.handleKey({
+      name: "click",
+      ctrl: false,
+      shift: false,
+      meta: false,
+      mouse: { type: "click", button: "left", col: 15, row: 12 },
+    });
+    assert.equal((view as any).isModeModalOpen, false);
+    assert.equal((view as any).selectedChatMode, "thread-temp");
+    // 4. Cancel with Escape
+    await view.handleKey({ name: "f4", ctrl: false, shift: false, meta: false });
+    assert.equal((view as any).isModeModalOpen, true);
+    await view.handleKey({ name: "escape", ctrl: false, shift: false, meta: false });
+    assert.equal((view as any).isModeModalOpen, false);
+  } finally {
+    setRuntimeChatMode(initialMode);
+    if (backup !== null) {
+      fs.writeFileSync(p, backup, "utf-8");
+    } else if (fs.existsSync(p)) {
+      fs.unlinkSync(p);
+    }
+    resetTuiSettingsCacheForTests();
+  }
 });
 
 test("TUI ChatView: supports cursor movement and in-place character insertion with Left/Right arrows", async () => {

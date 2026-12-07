@@ -56,7 +56,7 @@ export async function buildFinalContext(
     enableThinking,
     conversationKey,
     hasExplicitConversationKey,
-    chatMode = "thread",
+    chatMode = "thread-temp",
   } = params;
 
   const modelContextWindow = getModelContextWindow(modelId);
