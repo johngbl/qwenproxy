@@ -549,3 +549,28 @@ test("isBrowserUnauthorizedPayload: catches both HTTP 401 and HTTP 200 unauthori
     false,
   );
 });
+
+test("getBasicHeaders: fails fast when account is in WafChallenge quarantine", async () => {
+  const {
+    getBasicHeaders,
+    registerPlaywrightAccountForTests,
+    unregisterPlaywrightAccountForTests,
+  } = await import("../services/playwright.ts");
+  const { markAccountRateLimited, clearAccountCooldown } = await import(
+    "../core/account-manager.ts"
+  );
+
+  const accountId = "test-waf-fail-fast";
+  registerPlaywrightAccountForTests(accountId, { isClosed: () => false } as any, Date.now());
+  markAccountRateLimited(accountId, 60_000, "WafChallenge", { silent: true });
+
+  try {
+    await assert.rejects(
+      () => getBasicHeaders(accountId),
+      /WafChallenge quarantine/,
+    );
+  } finally {
+    clearAccountCooldown(accountId);
+    unregisterPlaywrightAccountForTests(accountId);
+  }
+});

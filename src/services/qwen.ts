@@ -2029,8 +2029,15 @@ async function syncQwenRequestPersonalizationInternal(
   // should be a valid dictionary..." — the body is not parsed as a JSON object).
   ({ raw, json } = await attemptPost(requestHeaders));
 
-  // WAF Challenge fast detection and recovery
-  if (looksLikeAntiBotChallengeText(raw)) {
+  const isValidSettingsPayload =
+    Boolean(json) &&
+    typeof json === "object" &&
+    (json.success === true || json.data?.personalization !== undefined);
+
+  // WAF Challenge fast detection and recovery. Ignore successful/valid settings JSON
+  // because Qwen echoes back `data.personalization.instruction`, which can legitimately
+  // contain words like "captcha", "baxia", or "punish" from agent/project docs.
+  if (!isValidSettingsPayload && looksLikeAntiBotChallengeText(raw)) {
     if (accountId) {
       try {
         const solved = await recoverBaxiaCaptcha(accountId, "personalization", {
@@ -2041,7 +2048,11 @@ async function syncQwenRequestPersonalizationInternal(
         }
       } catch {}
     }
-    if (looksLikeAntiBotChallengeText(raw)) {
+    const stillValidSettings =
+      Boolean(json) &&
+      typeof json === "object" &&
+      (json.success === true || json.data?.personalization !== undefined);
+    if (!stillValidSettings && looksLikeAntiBotChallengeText(raw)) {
       logger.warn(`[Qwen] WAF challenge detected during personalization for ${cacheKey}; failing fast for account rotation`);
       return false;
     }
@@ -2698,7 +2709,7 @@ export async function fetchQwenModels(
       },
     }),
     undefined,
-    { referrer: qwenUrl("/"), timeoutMs: 10_000 },
+    { referrer: qwenUrl("/"), timeoutMs: 10_000, noMutexRecovery: true },
   );
 
   if (!response.ok) {
@@ -3152,7 +3163,7 @@ async function createQwenStreamInternal(
         activeHeaders,
         model,
         accountId,
-        options?.chatMode ?? "thread",
+        options?.chatMode ?? config.qwen.chatMode,
       );
       chatSessionId = acquired.chatId;
       leasedWarmChat = acquired.leasedFromPool;
@@ -3171,7 +3182,7 @@ async function createQwenStreamInternal(
         activeHeaders,
         model,
         accountId,
-        options?.chatMode ?? "thread",
+        options?.chatMode ?? config.qwen.chatMode,
       );
       chatSessionId = acquired.chatId;
       leasedWarmChat = acquired.leasedFromPool;
@@ -3231,10 +3242,16 @@ async function createQwenStreamInternal(
       });
     }
 
-    // Dynamic idle timeout based on model type and payload size
-    // Base timeout for gaps between chunks is governed by IDLE_STREAM_TIMEOUT (default 60s)
-    // plus dynamic payload scaling (30s per MB).
-    const baseTimeoutMs = config.timeouts.idleStreamTimeout;
+    // Dynamic idle timeout based on model type and payload size.
+    // Thinking models legitimately pause >60s between reasoning/tool phases
+    // after `response.created`, so use REASONING_MODEL_TIMEOUT (300s) as base;
+    // non-thinking models keep IDLE_STREAM_TIMEOUT (60s), plus 30s per MB.
+    const baseTimeoutMs = enableThinking
+      ? Math.max(
+          config.timeouts.idleStreamTimeout,
+          config.timeouts.reasoningModelTimeout,
+        )
+      : config.timeouts.idleStreamTimeout;
     const dynamicIdleTimeoutMs = computeDynamicIdleTimeout({
       enableThinking,
       parallelEscape: options?.parallelEscape,
@@ -3306,7 +3323,7 @@ async function createQwenStreamInternal(
     chatId: chatSessionId || null,
     parentId: actualParentId ?? "",
     chat_id: chatSessionId || null,
-    chat_mode: isLocalChatMode(options?.chatMode) ? "local" : "normal",
+    chat_mode: isLocalChatMode(options?.chatMode ?? config.qwen.chatMode) ? "local" : "normal",
     model: model,
     parent_id: actualParentId,
     messages: [

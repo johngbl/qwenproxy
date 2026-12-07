@@ -1263,6 +1263,13 @@ export async function getBasicHeaders(accountId: string): Promise<{
   secChUaPlatform: string;
   version: string;
 }> {
+  const cooldown = getAccountCooldownInfo(accountId);
+  if (cooldown?.onCooldown && cooldown.reason === "WafChallenge") {
+    throw new Error(
+      `Account ${accountId} is in WafChallenge quarantine (${Math.ceil(cooldown.remainingMs / 1000)}s remaining); skipping header fetch`,
+    );
+  }
+
   const page = accountPages.get(accountId);
   if (!page) {
     throw new Error(`Playwright not initialized for account: ${accountId}`);
@@ -1280,6 +1287,19 @@ export async function getBasicHeaders(accountId: string): Promise<{
     Math.max(PLAYWRIGHT_MUTEX_WAIT_MS, config.timeouts.headers + 30_000),
   );
   try {
+    const cooldownAfterLock = getAccountCooldownInfo(accountId);
+    if (
+      cooldownAfterLock?.onCooldown &&
+      cooldownAfterLock.reason === "WafChallenge"
+    ) {
+      throw new Error(
+        `Account ${accountId} entered WafChallenge quarantine while waiting for mutex`,
+      );
+    }
+    const lockedPage = accountPages.get(accountId);
+    if (!lockedPage || lockedPage.isClosed()) {
+      throw new Error(`Playwright not initialized for account: ${accountId}`);
+    }
     touchAccountActivity(accountId);
     // Get real user agent + client hints from the browser. They are constant
     // for the lifetime of the context, so they are fetched once and cached per
@@ -1837,8 +1857,8 @@ export async function initPlaywrightForAccount(
         if (!acctPage.isClosed() && (acctPage.url() === "about:blank" || !acctPage.url().startsWith(qwenOrigin()))) {
           try {
             await acctPage.goto(qwenUrl("/"), {
-              waitUntil: "commit",
-              timeout: Math.min(config.timeouts.navigation, 10_000),
+              waitUntil: "domcontentloaded",
+              timeout: Math.min(config.timeouts.navigation, 20_000),
             });
             await sleep(200);
           } catch (err: any) {
@@ -3610,24 +3630,7 @@ export async function captureQwenHeaders(
   timeoutMs = config.timeouts.headers,
   triggerGraceMs = HEADER_CAPTURE_TRIGGER_GRACE_MS,
 ): Promise<void> {
-  let page = pageOverride ?? accountPages.get(accountId);
-  if (!page || page.isClosed()) {
-    const { isRunningUnderNodeTest } = await import("../core/paths.ts");
-    if (!isRunningUnderNodeTest()) {
-      const { getAccountCredentials } = await import("../core/accounts.ts");
-      const creds = getAccountCredentials(accountId);
-      if (creds) {
-        await initPlaywrightForAccount(
-          creds,
-          config.playwright.headless,
-          config.playwright.browser,
-          { skipHeaderCapture: true },
-        ).catch(() => {});
-        page = accountPages.get(accountId);
-      }
-    }
-  }
-
+  const page = pageOverride ?? accountPages.get(accountId);
   if (!page || page.isClosed()) {
     throw new Error(`Playwright page unavailable for header capture: ${accountId}`);
   }
@@ -4483,6 +4486,13 @@ async function refreshHeadersInternal(
           return;
         }
       }
+    }
+
+    const cooldown = getAccountCooldownInfo(accountId);
+    if (cooldown?.onCooldown && cooldown.reason === "WafChallenge") {
+      throw new Error(
+        `Account ${accountId} is in WafChallenge quarantine; skipping header recapture`,
+      );
     }
 
     await captureQwenHeaders(accountId, undefined, boundedTimeoutMs);

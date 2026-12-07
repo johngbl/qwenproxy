@@ -231,8 +231,26 @@ export class Metrics extends EventEmitter {
   get(name: string, labels?: Record<string, string>): MetricPoint | null {
     const metric = this.metrics.get(name);
     if (!metric) return null;
-    const key = labels ? JSON.stringify(labels) : "default";
-    return metric.values.get(key) || null;
+    if (labels) {
+      return metric.values.get(JSON.stringify(labels)) || null;
+    }
+    const direct = metric.values.get("default");
+    if (direct) return direct;
+    if (metric.values.size === 0 || metric.type === "histogram") return null;
+
+    // Aggregate across labeled series (e.g. captcha.* tagged with {solver})
+    // when callers query total counter/gauge values without labels.
+    let total = 0;
+    let latestTs = 0;
+    for (const point of metric.values.values()) {
+      if (typeof point.value === "number") {
+        total += point.value;
+      }
+      if (point.timestamp > latestTs) {
+        latestTs = point.timestamp;
+      }
+    }
+    return { value: total, timestamp: latestTs };
   }
 
   formatPrometheus(): string {

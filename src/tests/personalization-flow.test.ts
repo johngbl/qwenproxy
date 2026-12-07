@@ -192,3 +192,54 @@ test("Personalization: error propagation from syncQwenRequestPersonalization", a
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Personalization: ignores WAF keywords echoed inside valid settings JSON", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    const url =
+      typeof args[0] === "string" ? args[0] : args[0]?.toString() || "";
+    if (url.includes("/api/v2/users/user/settings/update")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            personalization: {
+              instruction:
+                "Project mentions baxia, captcha, _____tmd_____, and punish in docs.",
+              enable_for_new_chat: true,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            personalization: {
+              instruction:
+                "Project mentions baxia, captcha, _____tmd_____, and punish in docs.",
+              enable_for_new_chat: true,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return originalFetch(...args);
+  }) as typeof globalThis.fetch;
+
+  try {
+    const { syncQwenRequestPersonalization } = await import("../services/qwen.ts");
+    const ok = await syncQwenRequestPersonalization(
+      "Project mentions baxia, captcha, _____tmd_____, and punish in docs.",
+      undefined,
+      { model: "qwen3.8-max", forceSync: true },
+    );
+    assert.strictEqual(ok, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

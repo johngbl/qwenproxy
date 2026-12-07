@@ -89,7 +89,7 @@ const BAXIA_TRACK_SELECTOR =
 const BAXIA_SUCCESS_SELECTOR =
   ".btn_ok, .nc_ok, .nc_success, .nc_result, .nc_wrapper.nc-success, .nc_wrapper.success, [data-nc-lang=\"SUCCESS\"], [data-nc-lang=\"success\"], #nc-loading-circle";
 const BAXIA_RELOAD_SELECTOR =
-  "#nc_1_refresh1, .errloading a, .nc-container .errloading a, .btn_refresh, .clickCaptcha_text .btn_refresh, [data-nc-lang=\"REFRESH\"], a[id*=\"refresh\"]";
+  "#nc_1_refresh1, [id*=\"refresh1\"], .errloading a, .errloading, .nc-container .errloading, .btn_refresh, .clickCaptcha_text .btn_refresh, [data-nc-lang=\"REFRESH\"], a[id*=\"refresh\"]";
 /**
  * A challenge served to a background fetch never renders anything: the WAF
  * answers the XHR with the punish document instead of the expected payload, so
@@ -211,20 +211,57 @@ async function waitForHidden(locator: Locator, timeoutMs: number): Promise<boole
   }
 }
 
+const PUZZLE_RESULT_SELECTOR = ".puzzle-captcha-result";
+const ALIYUN_SUCCESS_SELECTOR =
+  ".verified, #aliyunCaptcha-sliding-slider.ok, .aliyunCaptcha-sliding-text-box.verified, [data-nc-lang='SUCCESS'], .puzzle-captcha-container.success, .puzzle-captcha-result.success";
+const ALIYUN_FAILURE_SELECTOR =
+  "#aliyunCaptcha-sliding-body.fail, #aliyunCaptcha-sliding-slider.fail, .aliyunCaptcha-sliding-text-box.fail, #aliyunCaptcha-errorTip, .puzzle-captcha-container.fail, .puzzle-captcha-result.fail, .puzzle-captcha-result.error";
+
+function isFailureResultText(text: string): boolean {
+  return /fail|error|try\s*again|retry|incorrect|wrong|invalid|timeout|失败|错误|重试|再试|超时/i.test(
+    text,
+  );
+}
+
+function isSuccessResultText(text: string): boolean {
+  return /success|passed|verified|complete|通过|成功/i.test(text);
+}
+
+async function inspectPuzzleResultState(
+  page: Page,
+): Promise<"solved" | "failed" | "pending"> {
+  if (typeof page.locator !== "function") return "pending";
+  const result = page.locator(PUZZLE_RESULT_SELECTOR).first();
+  if (!(await isVisible(result))) return "pending";
+
+  const classAttr =
+    typeof result.getAttribute === "function"
+      ? (await result.getAttribute("class").catch(() => "")) ?? ""
+      : "";
+  const text =
+    typeof result.textContent === "function"
+      ? (await result.textContent().catch(() => "")) ?? ""
+      : "";
+
+  if (/\b(?:fail|error)\b/i.test(classAttr) || isFailureResultText(text)) {
+    return "failed";
+  }
+  if (/\b(?:success|ok|verified)\b/i.test(classAttr) || isSuccessResultText(text)) {
+    return "solved";
+  }
+  return "pending";
+}
+
 async function waitForAliyunSolved(
   page: Page,
   block: Locator,
   timeoutMs: number,
 ): Promise<boolean> {
-  const successLocator = page
-    .locator(
-      ".verified, #aliyunCaptcha-sliding-slider.ok, .aliyunCaptcha-sliding-text-box.verified, [data-nc-lang='SUCCESS'], .puzzle-captcha-result:not([style*='display: none']), .puzzle-captcha-result .result-icon, .puzzle-captcha-container.success",
-    )
-    .first();
+  const successLocator = page.locator(ALIYUN_SUCCESS_SELECTOR).first();
+  const failureLocator = page.locator(ALIYUN_FAILURE_SELECTOR).first();
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
     if (!(await isVisible(block))) return true;
-    if (await isVisible(successLocator)) return true;
     try {
       if (typeof page.url === "function") {
         const u = page.url();
@@ -233,17 +270,25 @@ async function waitForAliyunSolved(
         }
       }
     } catch {}
+    if (await isVisible(successLocator)) return true;
+    if (await isVisible(failureLocator)) return false;
+
+    const puzzleState = await inspectPuzzleResultState(page);
+    if (puzzleState === "solved") return true;
+    if (puzzleState === "failed") return false;
+
     if (Date.now() >= deadline) return false;
     await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
   }
 }
 
 /**
- * Locate the hole in the background image by scoring the vertical edges of
- * the puzzle-piece silhouette against the background gradients. Returns the
+ * Locate the hole in the background image using the 2D alpha-contour directional
+ * gradient and interior-vs-surround luminance contrast (works identically on
+ * both dark-shadow cutouts and bright-white highlight cutouts). Returns the
  * horizontal offset in the image's natural coordinate space.
  */
-async function computeAliyunPuzzleOffset(
+export async function computeAliyunPuzzleOffset(
   page: Page,
 ): Promise<AliyunPuzzleOffset> {
   return page.evaluate(async (): Promise<AliyunPuzzleOffset> => {
@@ -381,78 +426,168 @@ async function computeAliyunPuzzleOffset(
         return { ok: false, reason: "empty puzzle piece" };
       }
 
-      const pieceContainer = piece.parentElement;
       let yOffset = 0;
-      if (pieceContainer) {
-        const topStyle = pieceContainer.style.top || (typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(pieceContainer).top : "");
-        if (topStyle) {
-          const parsedTop = parseFloat(topStyle);
-          if (!isNaN(parsedTop) && parsedTop > 0) {
-            const renderedHeight = background.clientHeight || height;
-            const scaleY = renderedHeight > 0 ? height / renderedHeight : 1;
-            yOffset = parsedTop * scaleY;
+      let initialLeft = 0;
+      const bgRect =
+        typeof background.getBoundingClientRect === "function"
+          ? background.getBoundingClientRect()
+          : null;
+      const pieceRect =
+        typeof piece.getBoundingClientRect === "function"
+          ? piece.getBoundingClientRect()
+          : null;
+      if (
+        bgRect &&
+        pieceRect &&
+        bgRect.width > 0 &&
+        bgRect.height > 0 &&
+        pieceRect.width > 0
+      ) {
+        yOffset = (pieceRect.top - bgRect.top) * (height / bgRect.height);
+        initialLeft = (pieceRect.left - bgRect.left) * (width / bgRect.width);
+      } else {
+        const pieceContainer = piece.parentElement;
+        if (pieceContainer) {
+          const topStyle =
+            pieceContainer.style.top ||
+            (typeof window !== "undefined" && window.getComputedStyle
+              ? window.getComputedStyle(pieceContainer).top
+              : "");
+          if (topStyle) {
+            const parsedTop = parseFloat(topStyle);
+            if (!isNaN(parsedTop) && parsedTop > 0) {
+              const renderedHeight = background.clientHeight || height;
+              const scaleY = renderedHeight > 0 ? height / renderedHeight : 1;
+              yOffset = parsedTop * scaleY;
+            }
           }
         }
       }
 
-      const yStart = Math.max(1, Math.min(height - 2, Math.round(yOffset + pieceMinY + 5)));
-      const yEnd = Math.max(
-        yStart,
-        Math.min(height - 2, Math.round(yOffset + pieceMaxY - 5)),
-      );
-      const sampleHeight = yEnd - yStart + 1;
-      const columnGradients = new Float32Array(width);
-      const columnLuminance = new Float32Array(width);
-      for (let x = 1; x < width - 1; x++) {
-        let gradient = 0;
-        let lum = 0;
-        for (let y = yStart; y <= yEnd; y++) {
-          const left = (y * width + x - 1) * 4;
-          const right = (y * width + x + 1) * 4;
-          const center = (y * width + x) * 4;
-          gradient +=
-            Math.abs(backgroundData[right] - backgroundData[left]) +
-            Math.abs(backgroundData[right + 1] - backgroundData[left + 1]) +
-            Math.abs(backgroundData[right + 2] - backgroundData[left + 2]);
-          lum += (backgroundData[center] + backgroundData[center + 1] + backgroundData[center + 2]) / 3;
+      // Precompute 1-byte opacity grid (avoid nested arrow helpers so tsx/esbuild
+      // keepNames never emits `__name(...)` inside browser page.evaluate).
+      const alphaMask = new Uint8Array(pieceWidth * pieceHeight);
+      for (let py = 0; py < pieceHeight; py++) {
+        for (let px = 0; px < pieceWidth; px++) {
+          if (pieceData[(py * pieceWidth + px) * 4 + 3] > 100) {
+            alphaMask[py * pieceWidth + px] = 1;
+          }
         }
-        columnGradients[x] = gradient;
-        columnLuminance[x] = lum / sampleHeight;
       }
 
-      let bestX = 0;
-      let bestScore = 0;
-      const minCandidateX = 10;
-      const maxCandidateX = width - puzzleWidth - 2;
-      for (
-        let candidateX = minCandidateX;
-        candidateX <= maxCandidateX;
-        candidateX++
-      ) {
-        let leftMax = 0;
-        for (let dx = -2; dx <= 2; dx++) {
-          const value = columnGradients[candidateX + pieceMinX + dx] || 0;
-          if (value > leftMax) leftMax = value;
-        }
-        let rightMax = 0;
-        for (let dx = -3; dx <= 1; dx++) {
-          const value = columnGradients[candidateX + pieceMaxX + dx] || 0;
-          if (value > rightMax) rightMax = value;
-        }
-        const edgeScore = Math.sqrt(leftMax * rightMax);
+      // Extract 2D alpha contour (with inward normals), interior, and narrow surround
+      // samples so dark-shadow holes (Sufei punish) and bright cutouts (Aliyun 2.0)
+      // both produce a sharp directional peak without distraction by bright clutter.
+      const boundary: Array<[number, number, number, number]> = [];
+      const interior: Array<[number, number]> = [];
+      const surround: Array<[number, number]> = [];
+      for (let py = 0; py < pieceHeight; py++) {
+        for (let px = 0; px < pieceWidth; px++) {
+          const opaque = alphaMask[py * pieceWidth + px] === 1;
+          const up = py > 0 && alphaMask[(py - 1) * pieceWidth + px] === 1;
+          const down =
+            py + 1 < pieceHeight && alphaMask[(py + 1) * pieceWidth + px] === 1;
+          const left = px > 0 && alphaMask[py * pieceWidth + (px - 1)] === 1;
+          const right =
+            px + 1 < pieceWidth && alphaMask[py * pieceWidth + (px + 1)] === 1;
 
-        // Aliyun slots are bright white / translucent highlight overlays (typically lum > 150)
-        let slotLum = 0;
-        for (let px = 0; px < puzzleWidth; px++) {
-          slotLum += columnLuminance[candidateX + px] || 0;
+          if (opaque) {
+            if (!up || !down || !left || !right) {
+              const nx = (right ? 1 : 0) - (left ? 1 : 0);
+              const ny = (down ? 1 : 0) - (up ? 1 : 0);
+              if (nx !== 0 || ny !== 0) {
+                boundary.push([px, py, nx, ny]);
+              }
+            } else if ((px + py) % 2 === 0) {
+              interior.push([px, py]);
+            }
+          } else if ((px + py) % 3 === 0) {
+            const near2 =
+              (px >= 2 && alphaMask[py * pieceWidth + (px - 2)] === 1) ||
+              (px + 2 < pieceWidth && alphaMask[py * pieceWidth + (px + 2)] === 1) ||
+              (py >= 2 && alphaMask[(py - 2) * pieceWidth + px] === 1) ||
+              (py + 2 < pieceHeight && alphaMask[(py + 2) * pieceWidth + px] === 1);
+            if (near2) {
+              surround.push([px, py]);
+            }
+          }
         }
-        slotLum /= puzzleWidth;
-        const lumBonus = slotLum > 180 ? 2.5 : slotLum > 150 ? 1.5 : 1.0;
-        const score = edgeScore * lumBonus;
+      }
+      if (boundary.length === 0) {
+        return { ok: false, reason: "no matching hole edge" };
+      }
+
+      const gray = new Float32Array(width * height);
+      for (let i = 0; i < width * height; i++) {
+        const base = i * 4;
+        gray[i] =
+          backgroundData[base] * 0.299 +
+          backgroundData[base + 1] * 0.587 +
+          backgroundData[base + 2] * 0.114;
+      }
+
+      let bestLeft = 0;
+      let bestScore = 0;
+      const minLeft = Math.max(8 - pieceMinX, 0);
+      const maxLeft = width - pieceMaxX - 2;
+      const yRounded = Math.round(yOffset);
+      for (let left = minLeft; left <= maxLeft; left++) {
+        let dirEdgeSum = 0;
+        let absEdgeSum = 0;
+        let edgeSamples = 0;
+        for (let i = 0; i < boundary.length; i++) {
+          const [px, py, nx, ny] = boundary[i]!;
+          const bx = left + px;
+          const by = yRounded + py;
+          if (bx <= 1 || bx >= width - 2 || by <= 1 || by >= height - 2) {
+            continue;
+          }
+          const gx = gray[by * width + bx + 1] - gray[by * width + bx - 1];
+          const gy =
+            gray[(by + 1) * width + bx] - gray[(by - 1) * width + bx];
+          dirEdgeSum += gx * nx + gy * ny;
+          absEdgeSum += Math.abs(gx) + Math.abs(gy);
+          edgeSamples++;
+        }
+        if (edgeSamples === 0) continue;
+
+        let inSum = 0;
+        let inCount = 0;
+        for (let i = 0; i < interior.length; i++) {
+          const [px, py] = interior[i]!;
+          const bx = left + px;
+          const by = yRounded + py;
+          if (bx >= 0 && bx < width && by >= 0 && by < height) {
+            inSum += gray[by * width + bx];
+            inCount++;
+          }
+        }
+
+        let outSum = 0;
+        let outCount = 0;
+        for (let i = 0; i < surround.length; i++) {
+          const [px, py] = surround[i]!;
+          const bx = left + px;
+          const by = yRounded + py;
+          if (bx >= 0 && bx < width && by >= 0 && by < height) {
+            outSum += gray[by * width + bx];
+            outCount++;
+          }
+        }
+
+        const coherentDir = Math.abs(dirEdgeSum) / edgeSamples;
+        const meanIn = inCount > 0 ? inSum / inCount : 0;
+        const meanOut = outCount > 0 ? outSum / outCount : 0;
+        const contrast =
+          inCount > 0 && outCount > 0 ? Math.abs(meanOut - meanIn) : 0;
+        const score =
+          coherentDir * 2.0 +
+          contrast +
+          (absEdgeSum / edgeSamples) * 0.25;
 
         if (score > bestScore) {
           bestScore = score;
-          bestX = candidateX;
+          bestLeft = left;
         }
       }
 
@@ -461,7 +596,7 @@ async function computeAliyunPuzzleOffset(
       }
       return {
         ok: true,
-        offsetX: bestX - pieceMinX,
+        offsetX: Math.max(0, Math.round(bestLeft - initialLeft)),
         naturalWidth: width,
       };
     } catch (error) {
@@ -492,6 +627,25 @@ export async function solveAliyunWafCaptcha(
   options: AliyunWafSolverOptions = {},
 ): Promise<boolean> {
   const waitForMs = Math.max(0, options.waitForMs ?? 0);
+  const detected = await findVisibleLocatorWithin(
+    page,
+    ALIYUN_WAF_BLOCK_SELECTORS,
+    waitForMs,
+  );
+  if (!detected) return false;
+
+  // The same physical-pointer rule as Baxia: two solvers must never
+  // interleave drag events on one browser.
+  return withCaptchaMouseLock(() =>
+    solveAliyunWafCaptchaUnlocked(page, options, detected),
+  );
+}
+
+async function solveAliyunWafCaptchaUnlocked(
+  page: Page,
+  options: AliyunWafSolverOptions = {},
+  preDetected?: { selector: string; locator: Locator } | null,
+): Promise<boolean> {
   const maxAttempts = Math.max(
     1,
     Math.min(5, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS),
@@ -506,115 +660,125 @@ export async function solveAliyunWafCaptcha(
     options.sliderTimeoutMs ?? DEFAULT_SLIDER_TIMEOUT_MS,
   );
 
-  const detected = await findVisibleLocatorWithin(
-    page,
-    ALIYUN_WAF_BLOCK_SELECTORS,
-    waitForMs,
-  );
+  const detected =
+    preDetected ??
+    (await findVisibleLocatorWithin(page, ALIYUN_WAF_BLOCK_SELECTORS, 0));
   if (!detected) return false;
 
-  // The same physical-pointer rule as Baxia: two solvers must never
-  // interleave drag events on one browser.
-  return withCaptchaMouseLock(async () => {
-    const block = detected.locator;
-    if (!(await isVisible(block))) return false;
-    logBaxiaCaptcha("aliyun_detected", { selector: detected.selector });
+  const block = detected.locator;
+  if (!(await isVisible(block))) return false;
+  logBaxiaCaptcha("aliyun_detected", { selector: detected.selector });
 
-    if (typeof page.evaluate === "function") {
-      await page
-        .evaluate(() => {
-          try {
-            if (document.exitPointerLock) document.exitPointerLock();
-            window.focus();
-          } catch {}
-        })
-        .catch(() => {});
+  if (typeof page.evaluate === "function") {
+    await page
+      .evaluate(() => {
+        try {
+          if (document.exitPointerLock) document.exitPointerLock();
+          window.focus();
+        } catch {}
+      })
+      .catch(() => {});
+  }
+
+  let lastReason = "unknown";
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (typeof page.isClosed === "function" && page.isClosed()) {
+      lastReason = "page_closed";
+      break;
     }
-
-    let lastReason = "unknown";
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const offset = await computeAliyunPuzzleOffset(page);
-        if (
-          !offset.ok ||
-          typeof offset.offsetX !== "number" ||
-          typeof offset.naturalWidth !== "number" ||
-          offset.naturalWidth <= 0
-        ) {
-          lastReason = offset.reason || "offset_unavailable";
+    try {
+      const offset = await computeAliyunPuzzleOffset(page);
+      if (
+        !offset.ok ||
+        typeof offset.offsetX !== "number" ||
+        typeof offset.naturalWidth !== "number" ||
+        offset.naturalWidth <= 0
+      ) {
+        lastReason = offset.reason || "offset_unavailable";
+        logBaxiaCaptcha("aliyun_offset_failed", {
+          attempt,
+          reason: lastReason,
+        });
+      } else {
+        const slider = page.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
+        const track = page.locator(ALIYUN_PUZZLE_TRACK_SELECTOR).first();
+        await slider.waitFor({ state: "visible", timeout: sliderTimeoutMs });
+        const [sliderBox, trackBox] = await Promise.all([
+          slider.boundingBox({ timeout: sliderTimeoutMs }),
+          track.boundingBox({ timeout: sliderTimeoutMs }),
+        ]);
+        if (!sliderBox || !trackBox || trackBox.width <= 0) {
+          lastReason = "bounds_unavailable";
           logBaxiaCaptcha("aliyun_offset_failed", {
             attempt,
             reason: lastReason,
           });
         } else {
-          const slider = page.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
-          const track = page.locator(ALIYUN_PUZZLE_TRACK_SELECTOR).first();
-          await slider.waitFor({ state: "visible", timeout: sliderTimeoutMs });
-          const [sliderBox, trackBox] = await Promise.all([
-            slider.boundingBox(),
-            track.boundingBox(),
-          ]);
-          if (!sliderBox || !trackBox || trackBox.width <= 0) {
-            lastReason = "bounds_unavailable";
-            logBaxiaCaptcha("aliyun_offset_failed", {
-              attempt,
-              reason: lastReason,
-            });
+          const scale = trackBox.width / offset.naturalWidth;
+          const dragDistance = Math.round(offset.offsetX * scale);
+          logBaxiaCaptcha("aliyun_geometry", {
+            attempt,
+            offset: offset.offsetX,
+            scale: Number(scale.toFixed(2)),
+            distance: dragDistance,
+          });
+          if (dragDistance <= 0) {
+            lastReason = "non_positive_distance";
           } else {
-            const scale = trackBox.width / offset.naturalWidth;
-            const dragDistance = Math.round(offset.offsetX * scale);
-            logBaxiaCaptcha("aliyun_geometry", {
-              attempt,
-              offset: offset.offsetX,
-              scale: Number(scale.toFixed(2)),
-              distance: dragDistance,
-            });
-            if (dragDistance <= 0) {
-              lastReason = "non_positive_distance";
-            } else {
-              const startX = sliderBox.x + sliderBox.width / 2;
-              const startY = sliderBox.y + sliderBox.height / 2;
-              await humanDrag(
-                page,
-                startX,
-                startY,
-                startX + dragDistance,
-                startY,
+            const startX = sliderBox.x + sliderBox.width / 2;
+            const startY = sliderBox.y + sliderBox.height / 2;
+            await humanDrag(
+              page,
+              startX,
+              startY,
+              startX + dragDistance,
+              startY,
+            );
+            if (await waitForAliyunSolved(page, block, settleMs)) {
+              logBaxiaCaptcha(
+                "aliyun_solve_succeeded",
+                { attempt, distance: dragDistance },
+                true,
               );
-              if (await waitForAliyunSolved(page, block, settleMs)) {
-                logBaxiaCaptcha(
-                  "aliyun_solve_succeeded",
-                  { attempt, distance: dragDistance },
-                  true,
-                );
-                return true;
-              }
-              lastReason = "not_solved";
+              return true;
             }
+            lastReason = "not_solved";
           }
         }
-      } catch (error) {
-        lastReason =
-          error instanceof Error ? error.name : "UnknownError";
-        logBaxiaCaptcha("aliyun_offset_failed", {
-          attempt,
-          error: lastReason,
-          detail: sanitizeCaptchaErrorDetail(error),
-        });
       }
-
-      if (attempt < maxAttempts && retryDelayMs > 0) {
-        await sleep(retryDelayMs);
+    } catch (error) {
+      lastReason =
+        error instanceof Error ? error.name : "UnknownError";
+      const detail = sanitizeCaptchaErrorDetail(error);
+      logBaxiaCaptcha("aliyun_offset_failed", {
+        attempt,
+        error: lastReason,
+        detail,
+      });
+      if (/has been closed|page closed|target closed/i.test(detail)) {
+        break;
       }
     }
 
-    logBaxiaCaptcha(
-      "aliyun_solve_failed",
-      { attempts: maxAttempts, reason: lastReason },
-      true,
-    );
-    return false;
-  });
+    if (attempt < maxAttempts) {
+      if (typeof page.locator === "function") {
+        const puzzleResult = page.locator(PUZZLE_RESULT_SELECTOR).first();
+        if (await isVisible(puzzleResult)) {
+          await waitForHidden(puzzleResult, Math.max(retryDelayMs, 2_500));
+        }
+      }
+      if (retryDelayMs > 0) {
+        await sleep(retryDelayMs);
+      }
+    }
+  }
+
+  logBaxiaCaptcha(
+    "aliyun_solve_failed",
+    { attempts: maxAttempts, reason: lastReason },
+    true,
+  );
+  return false;
 }
 
 /** Aliyun's widget lives only on the auth page and renders quickly; probing it
@@ -891,6 +1055,10 @@ async function solveBaxiaCaptchaUnlocked(
   let sliderMissingReported = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (typeof page.isClosed === "function" && page.isClosed()) {
+      lastReason = "page_closed";
+      break;
+    }
     let stage = "slider_wait";
     try {
       const frame: BaxiaLocatorContext = frameSelector
@@ -898,13 +1066,25 @@ async function solveBaxiaCaptchaUnlocked(
         : page;
 
       // Check if Alibaba NoCaptcha entered the error300 / errloading state
-      // (e.g. from an earlier rejected drag, network hiccup, or expired token).
-      // If the reload link is visible, click it to trigger native noCaptcha.reset().
+      // (e.g. from an earlier rejected drag, network hiccup, or error:i3ijM7).
+      // Alibaba sometimes uses literal backticks in `id="`nc_1_refresh1`"` with no
+      // inner `<a>`, so click `.errloading` directly and reload top-level punish
+      // if the error banner persists.
       const reloadLink = frame.locator(BAXIA_RELOAD_SELECTOR).first();
       if (await isVisible(reloadLink)) {
         logBaxiaCaptcha("challenge_reload", { attempt });
         await reloadLink.click({ force: true }).catch(() => {});
         await sleep(500);
+        if (
+          !frameSelector &&
+          (await isVisible(reloadLink)) &&
+          typeof (page as { reload?: unknown }).reload === "function"
+        ) {
+          await page
+            .reload({ waitUntil: "domcontentloaded", timeout: sliderTimeoutMs })
+            .catch(() => {});
+          await sleep(500);
+        }
       }
 
       let slider: Locator;
@@ -929,7 +1109,9 @@ async function solveBaxiaCaptchaUnlocked(
         }
 
         if (await isVisible(aliyunSlider)) {
-          return await solveAliyunWafCaptcha(page, options);
+          // IMPORTANT: solveBaxiaCaptcha already holds captchaMouseLock; call the
+          // unlocked helper here so delegating to Aliyun never self-deadlocks.
+          return await solveAliyunWafCaptchaUnlocked(page, options);
         }
 
         slider = baxiaSlider;
@@ -940,13 +1122,13 @@ async function solveBaxiaCaptchaUnlocked(
       }
 
       stage = "geometry";
-      const sliderBox = await slider.boundingBox();
+      const sliderBox = await slider.boundingBox({ timeout: sliderTimeoutMs });
       if (!sliderBox) {
         lastReason = "bounds_unavailable";
         logBaxiaCaptcha("attempt_bounds_unavailable", { attempt });
       } else {
         const track = frame.locator(BAXIA_TRACK_SELECTOR);
-        const trackBox = await track.boundingBox();
+        const trackBox = await track.boundingBox({ timeout: sliderTimeoutMs });
         const trackWidth = trackBox?.width ?? 300;
         const dragDistance = Math.max(0, trackWidth - sliderBox.width);
         lastGeometry = {
@@ -967,6 +1149,7 @@ async function solveBaxiaCaptchaUnlocked(
             sliderBox.y + sliderBox.height / 2,
             sliderBox.x + sliderBox.width / 2 + dragDistance,
             sliderBox.y + sliderBox.height / 2,
+            { overshoot: false },
           );
         }
       }
@@ -1015,6 +1198,9 @@ async function solveBaxiaCaptchaUnlocked(
         error: errorKind,
         detail,
       });
+      if (/has been closed|page closed|target closed/i.test(detail)) {
+        break;
+      }
     }
 
     if (attempt < maxAttempts && retryDelayMs > 0) {

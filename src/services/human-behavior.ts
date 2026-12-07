@@ -47,13 +47,20 @@ export interface DragSample {
   delayMs: number;
 }
 
+export interface DragOptions {
+  /**
+   * Overshoot past the target and correct backwards (natural for mid-track
+   * jigsaw slots, harmful when dragging a Baxia NoCaptcha bar to a hard rail end).
+   */
+  overshoot?: boolean;
+}
+
 /**
  * Pure trajectory generator for a human slider drag.
  *
  * Baxia scores the *shape* of the drag, not just its endpoints, so the path
- * must reproduce the three things a real hand does that a linear ramp does not:
- * an acceleration ramp, an overshoot past the target followed by a correction
- * phase, and dwell pauses mid-path.
+ * must reproduce the things a real hand does that a linear ramp does not:
+ * an acceleration ramp, optional overshoot+correction, and dwell pauses mid-path.
  */
 export function buildDragTrajectory(
   startX: number,
@@ -61,15 +68,21 @@ export function buildDragTrajectory(
   endX: number,
   endY: number,
   rng: () => number = Math.random,
+  options: DragOptions = {},
 ): DragSample[] {
   const distance = Math.hypot(endX - startX, endY - startY);
   const steps = Math.max(30, Math.min(50, Math.round(distance / 6)));
   const samples: DragSample[] = [];
+  const allowOvershoot = options.overshoot !== false;
 
   // Overshoot target: real hands decelerate late and pass the mark, then
-  // correct. ~12% of the remaining distance, clamped so it stays on-page.
-  const overshootX = endX + Math.max(4, distance * 0.12);
-  const correctionSteps = Math.max(4, Math.round(steps * 0.2));
+  // correct. Disabled when dragging flush to the end of a full-width rail.
+  const overshootX = allowOvershoot
+    ? endX + Math.max(4, distance * 0.12)
+    : endX;
+  const correctionSteps = allowOvershoot
+    ? Math.max(4, Math.round(steps * 0.2))
+    : 0;
 
   for (let step = 1; step <= steps; step++) {
     const progress = step / steps;
@@ -120,6 +133,7 @@ export async function humanDrag(
   startY: number,
   endX: number,
   endY: number,
+  options: DragOptions = {},
 ): Promise<void> {
   // Approach with its own path, then dwell before pressing: a pointer that
   // teleports onto the handle and clicks instantly is the classic automation
@@ -130,7 +144,14 @@ export async function humanDrag(
   await sleep(logNormalDelay(120, 0.5));
 
   try {
-    for (const sample of buildDragTrajectory(startX, startY, endX, endY)) {
+    for (const sample of buildDragTrajectory(
+      startX,
+      startY,
+      endX,
+      endY,
+      Math.random,
+      options,
+    )) {
       await sleep(sample.delayMs);
       await page.mouse.move(sample.x, sample.y, { steps: 1 });
     }

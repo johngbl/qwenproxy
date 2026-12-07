@@ -39,3 +39,17 @@ test("formatPrometheus keeps plain counters/gauges unchanged", () => {
   assert.match(output, /^# TYPE requests\.total counter$/m);
   assert.match(output, /^requests\.total 2 /m);
 });
+
+test("metrics.get aggregates labeled counter series when queried without labels", () => {
+  metrics.reset();
+  metrics.increment("captcha.challenges.detected", 2, { solver: "baxia" });
+  metrics.increment("captcha.challenges.detected", 1, { solver: "aliyun" });
+  metrics.increment("captcha.solves.succeeded", 1, { solver: "baxia" });
+
+  assert.strictEqual(metrics.get("captcha.challenges.detected")?.value, 3);
+  assert.strictEqual(
+    metrics.get("captcha.challenges.detected", { solver: "baxia" })?.value,
+    2,
+  );
+  assert.strictEqual(metrics.get("captcha.solves.succeeded")?.value, 1);
+});

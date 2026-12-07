@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { FrameLocator, Locator, Page } from "patchright";
 import {
+  computeAliyunPuzzleOffset,
   extractBaxiaChallengeUrl,
   solveAliyunWafCaptcha,
   solveBaxiaCaptcha,
@@ -17,6 +18,8 @@ type LocatorOptions = {
     width: number;
     height: number;
   } | null>;
+  getAttribute?: (name: string) => Promise<string | null>;
+  textContent?: () => Promise<string | null>;
 };
 
 function locator(options: LocatorOptions = {}): Locator {
@@ -25,6 +28,8 @@ function locator(options: LocatorOptions = {}): Locator {
     isVisible: options.isVisible ?? (async () => false),
     waitFor: options.waitFor ?? (async () => undefined),
     boundingBox: options.boundingBox ?? (async () => null),
+    getAttribute: options.getAttribute ?? (async () => null),
+    textContent: options.textContent ?? (async () => ""),
   };
   return value as unknown as Locator;
 }
@@ -173,6 +178,7 @@ test("aliyun solver handles the Sufei punish puzzle captcha with #puzzle-captcha
     isVisible: () => Promise.resolve(blockVisible),
   });
   const slider = locator({
+    isVisible: async () => blockVisible,
     waitFor: async () => undefined,
     boundingBox: async () => ({ x: 0, y: 180, width: 48, height: 34 }),
   });
@@ -744,4 +750,338 @@ test("withAccountPage respects recoverOnTimeout=false and does not destroy conte
   } finally {
     unregisterPlaywrightAccountForTests(accountId);
   }
+});
+
+test("aliyun solver rejects visible .puzzle-captcha-result failure overlay", async () => {
+  let resultVisible = false;
+  const block = locator({ isVisible: async () => true });
+  const resultOverlay = locator({
+    isVisible: async () => resultVisible,
+    getAttribute: async () => "puzzle-captcha-result",
+    textContent: async () => "Verification failed. Try again",
+  });
+  const slider = locator({
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 0, y: 180, width: 48, height: 34 }),
+  });
+  const track = locator({
+    boundingBox: async () => ({ x: 0, y: 180, width: 320, height: 24 }),
+  });
+  const page = {
+    ...pageWithLocators(
+      {
+        ".puzzle-captcha-container": block,
+        "#puzzle-captcha-btn": slider,
+        ".puzzle-captcha-slider": track,
+        ".puzzle-captcha-result": resultOverlay,
+      },
+      baxiaFrame(locator(), locator()),
+      {
+        move: async () => undefined,
+        down: async () => undefined,
+        up: async () => {
+          resultVisible = true;
+        },
+      } as unknown as Page["mouse"],
+    ),
+    url: () => "https://chat.qwen.ai/api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc",
+    evaluate: async () => ({
+      ok: true,
+      offsetX: 139,
+      naturalWidth: 320,
+    }),
+  } as unknown as Page;
+
+  const captured = captureWarnings();
+  try {
+    const solved = await solveAliyunWafCaptcha(page, {
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      settleMs: 100,
+      waitForMs: 0,
+    });
+
+    assert.equal(solved, false);
+    assert.ok(
+      captured.warnings.some((w) => w.startsWith("❌ [Captcha] aliyun_solve_failed")),
+      "failed slide must not be logged as aliyun_solve_succeeded",
+    );
+    assert.equal(
+      captured.warnings.some((w) => w.startsWith("✅ [Captcha] aliyun_solve_succeeded")),
+      false,
+    );
+  } finally {
+    captured.restore();
+  }
+});
+
+function createSyntheticPuzzlePage(opts: {
+  bgWidth: number;
+  bgHeight: number;
+  bgGray: (x: number, y: number) => number;
+  pieceWidth: number;
+  pieceHeight: number;
+  pieceAlpha: (x: number, y: number) => number;
+  yOffset: number;
+}): Page {
+  const bgData = new Uint8ClampedArray(opts.bgWidth * opts.bgHeight * 4);
+  for (let y = 0; y < opts.bgHeight; y++) {
+    for (let x = 0; x < opts.bgWidth; x++) {
+      const g = Math.max(0, Math.min(255, Math.round(opts.bgGray(x, y))));
+      const idx = (y * opts.bgWidth + x) * 4;
+      bgData[idx] = g;
+      bgData[idx + 1] = g;
+      bgData[idx + 2] = g;
+      bgData[idx + 3] = 255;
+    }
+  }
+  const pcData = new Uint8ClampedArray(opts.pieceWidth * opts.pieceHeight * 4);
+  for (let y = 0; y < opts.pieceHeight; y++) {
+    for (let x = 0; x < opts.pieceWidth; x++) {
+      const idx = (y * opts.pieceWidth + x) * 4;
+      pcData[idx] = 128;
+      pcData[idx + 1] = 128;
+      pcData[idx + 2] = 128;
+      pcData[idx + 3] = opts.pieceAlpha(x, y);
+    }
+  }
+
+  const fakeBg = {
+    complete: true,
+    naturalWidth: opts.bgWidth,
+    naturalHeight: opts.bgHeight,
+    clientHeight: opts.bgHeight,
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      width: opts.bgWidth,
+      height: opts.bgHeight,
+    }),
+  };
+  const fakePiece = {
+    complete: true,
+    naturalWidth: opts.pieceWidth,
+    naturalHeight: opts.pieceHeight,
+    parentElement: { style: { top: `${opts.yOffset}px` } },
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: opts.yOffset,
+      width: opts.pieceWidth,
+      height: opts.pieceHeight,
+    }),
+  };
+
+  return {
+    evaluate: async (fn: () => Promise<unknown>) => {
+      const prevDoc = (globalThis as Record<string, unknown>).document;
+      (globalThis as Record<string, unknown>).document = {
+        getElementById: (id: string) =>
+          id === "puzzle-captcha-question-img" ? fakeBg : null,
+        querySelector: (sel: string) =>
+          sel.includes("puzzle") ? fakePiece : fakeBg,
+        createElement: () => {
+          let drawn = bgData;
+          return {
+            id: "",
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              drawImage: (img: unknown) => {
+                drawn = img === fakePiece ? pcData : bgData;
+              },
+              getImageData: () => ({ data: drawn }),
+            }),
+          };
+        },
+      };
+      try {
+        return await fn();
+      } finally {
+        if (prevDoc === undefined) {
+          delete (globalThis as Record<string, unknown>).document;
+        } else {
+          (globalThis as Record<string, unknown>).document = prevDoc;
+        }
+      }
+    },
+  } as unknown as Page;
+}
+
+test("computeAliyunPuzzleOffset finds dark cutout despite bright decoy highlights", async () => {
+  // 50x50 jigsaw square core [5..44, 5..44] with right protruding knob [45..49, 18..31]
+  const inShape = (px: number, py: number) =>
+    (px >= 5 && px <= 44 && py >= 5 && py <= 44) ||
+    (px >= 45 && px <= 49 && py >= 18 && py <= 31);
+  const targetLeft = 183;
+  const yOffset = 70;
+  const page = createSyntheticPuzzlePage({
+    bgWidth: 320,
+    bgHeight: 180,
+    pieceWidth: 50,
+    pieceHeight: 50,
+    yOffset,
+    pieceAlpha: (px, py) => (inShape(px, py) ? 255 : 0),
+    bgGray: (x, y) => {
+      // Bright decoy fruit highlight strip around x=115..148
+      if (x >= 115 && x <= 148 && y >= 72 && y <= 118) return 248;
+      // Dark shadow hole matching the exact jigsaw silhouette at targetLeft=183
+      if (inShape(x - targetLeft, y - yOffset)) return 85;
+      return 198;
+    },
+  });
+
+  const res = await computeAliyunPuzzleOffset(page);
+  assert.equal(res.ok, true);
+  assert.equal(res.naturalWidth, 320);
+  assert.ok(
+    Math.abs((res.offsetX ?? -1) - targetLeft) <= 2,
+    `expected offsetX near ${targetLeft}, got ${res.offsetX}`,
+  );
+});
+
+test("computeAliyunPuzzleOffset finds bright cutout hole as well", async () => {
+  const inShape = (px: number, py: number) =>
+    px >= 6 && px <= 43 && py >= 80 && py <= 118;
+  const targetLeft = 228;
+  const page = createSyntheticPuzzlePage({
+    bgWidth: 296,
+    bgHeight: 200,
+    pieceWidth: 52,
+    pieceHeight: 200,
+    yOffset: 0,
+    pieceAlpha: (px, py) => (inShape(px, py) ? 255 : 0),
+    bgGray: (x, y) => (inShape(x - targetLeft, y) ? 230 : 105),
+  });
+
+  const res = await computeAliyunPuzzleOffset(page);
+  assert.equal(res.ok, true);
+  assert.equal(res.naturalWidth, 296);
+  assert.ok(
+    Math.abs((res.offsetX ?? -1) - targetLeft) <= 2,
+    `expected offsetX near ${targetLeft}, got ${res.offsetX}`,
+  );
+});
+
+test("solveBaxiaCaptcha delegating top-level #puzzle-captcha-btn to Aliyun does not deadlock", async () => {
+  let blockVisible = true;
+  let dragged = false;
+  const block = locator({ isVisible: async () => blockVisible });
+  const slider = locator({
+    isVisible: async () => blockVisible,
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 0, y: 180, width: 48, height: 34 }),
+  });
+  const track = locator({
+    boundingBox: async () => ({ x: 0, y: 180, width: 320, height: 24 }),
+  });
+  const page = {
+    ...pageWithLocators(
+      {
+        ".puzzle-captcha-container": block,
+        "#puzzle-captcha-btn": slider,
+        ".puzzle-captcha-slider": track,
+        "#nocaptcha": block,
+      },
+      baxiaFrame(locator(), locator()),
+      {
+        move: async () => undefined,
+        down: async () => undefined,
+        up: async () => {
+          dragged = true;
+          blockVisible = false;
+        },
+      } as unknown as Page["mouse"],
+    ),
+    evaluate: async () => ({
+      ok: true,
+      offsetX: 183,
+      naturalWidth: 320,
+    }),
+  } as unknown as Page;
+
+  const solved = await Promise.race([
+    solveBaxiaCaptcha(page, {
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      settleMs: 100,
+      waitForMs: 0,
+    }),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("solveBaxiaCaptcha deadlocked")), 2_000),
+    ),
+  ]);
+
+  assert.equal(solved, true);
+  assert.equal(dragged, true);
+});
+
+test("captcha solver recovers from top-level errloading banner (error:i3ijM7) via reload fallback", async () => {
+  let errLoadingVisible = true;
+  let sliderVisible = false;
+  let reloaded = false;
+  let challengeVisible = true;
+
+  const reloadBanner = locator({
+    isVisible: async () => errLoadingVisible,
+  });
+  (reloadBanner as any).click = async () => {
+    // Clicking the non-link errloading text alone does not clear i3ijM7; page.reload must run.
+  };
+  const sliderLocator = locator({
+    isVisible: async () => sliderVisible,
+    waitFor: async () => {
+      if (!sliderVisible) throw new Error("slider not visible");
+    },
+    boundingBox: async () => ({ x: 100, y: 100, width: 42, height: 34 }),
+  });
+  const trackLocator = locator({
+    isVisible: async () => true,
+    boundingBox: async () => ({ x: 100, y: 100, width: 300, height: 34 }),
+  });
+
+  const page = {
+    ...pageWithLocators(
+      {
+        "#nocaptcha": locator({ isVisible: async () => challengeVisible }),
+        "#nc_1_n1z": sliderLocator,
+        "#nc_1_n1t": trackLocator,
+      },
+      baxiaFrame(locator(), locator()),
+      {
+        move: async () => undefined,
+        down: async () => undefined,
+        up: async () => {
+          challengeVisible = false;
+        },
+      } as unknown as Page["mouse"],
+    ),
+    reload: async () => {
+      reloaded = true;
+      errLoadingVisible = false;
+      sliderVisible = true;
+    },
+  } as unknown as Page;
+
+  // Override locator so BAXIA_RELOAD_SELECTOR resolves reloadBanner and BAXIA_SLIDER_SELECTOR resolves sliderLocator
+  const origLocator = page.locator.bind(page);
+  (page as any).locator = (selector: string) => {
+    if (selector.includes("errloading")) return reloadBanner;
+    if (selector.includes("nc_1_n1z") && selector.includes("puzzle-captcha-btn")) {
+      return sliderLocator;
+    }
+    if (selector.includes("nc_1_n1z")) return sliderLocator;
+    if (selector.includes("nc_1_n1t")) return trackLocator;
+    return origLocator(selector);
+  };
+
+  const solved = await solveBaxiaCaptcha(page, {
+    waitForMs: 0,
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    settleMs: 0,
+    sliderTimeoutMs: 50,
+  });
+
+  assert.equal(reloaded, true);
+  assert.equal(solved, true);
 });

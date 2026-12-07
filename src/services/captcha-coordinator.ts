@@ -92,6 +92,14 @@ export async function solveChallengeOnPage(
     const solved = await solveVisibleCaptcha(page, { ...solverOptions, waitForMs });
     if (!solved) {
       await dumpChallengeArtifacts(page, "captcha_failed");
+    } else if (page.url().includes(CHALLENGE_PATH_MARKER)) {
+      const settleDeadline = Date.now() + 600;
+      while (
+        Date.now() < settleDeadline &&
+        page.url().includes(CHALLENGE_PATH_MARKER)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
     }
     return solved;
   } finally {
@@ -143,7 +151,10 @@ export async function recoverBaxiaCaptcha(
     15_000,
     config.captcha.timeoutMs +
       config.captcha.maxAttempts *
-        (3_000 + config.captcha.retryDelayMs + config.captcha.settleMs) +
+        (Math.max(3_000, config.captcha.sliderTimeoutMs) +
+          config.captcha.retryDelayMs +
+          config.captcha.settleMs +
+          4_000) +
       2 * CHALLENGE_NAVIGATION_TIMEOUT_MS,
   );
 
