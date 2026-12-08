@@ -48,10 +48,14 @@ function pageWithLocators(
     locators[selector] ??
     (selector.includes("nc_1_n1z") ? locators["#nc_1_n1z"] : undefined) ??
     (selector.includes("nc_1_n1t") ? locators["#nc_1_n1t"] : undefined) ??
-    (selector.includes("sliding-slider") || selector.includes("puzzle-captcha-btn")
+    ((!selector.includes(".ok") &&
+      !selector.includes(".fail") &&
+      (selector.includes("sliding-slider") || selector.includes("puzzle-captcha-btn")))
       ? locators["#aliyunCaptcha-sliding-slider"] ?? locators["#puzzle-captcha-btn"]
       : undefined) ??
-    (selector.includes("sliding-body") || selector.includes("puzzle-captcha-slider")
+    ((!selector.includes(".ok") &&
+      !selector.includes(".fail") &&
+      (selector.includes("sliding-body") || selector.includes("puzzle-captcha-slider")))
       ? locators["#aliyunCaptcha-sliding-body"] ?? locators[".puzzle-captcha-slider"]
       : undefined) ??
     fallback;
@@ -1084,4 +1088,237 @@ test("captcha solver recovers from top-level errloading banner (error:i3ijM7) vi
 
   assert.equal(reloaded, true);
   assert.equal(solved, true);
+});
+
+test("solveVisibleCaptcha runs Aliyun puzzle solver only once on #baxia-punish without duplicate pass", async () => {
+  let downCalls = 0;
+  let upCalls = 0;
+  let resultVisible = false;
+  const block = locator({ isVisible: async () => true });
+  const resultOverlay = locator({
+    isVisible: async () => resultVisible,
+    getAttribute: async () => "puzzle-captcha-result",
+    textContent: async () => "Verification failed. Try again",
+  });
+  const slider = locator({
+    isVisible: async () => true,
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 0, y: 180, width: 48, height: 34 }),
+  });
+  const track = locator({
+    boundingBox: async () => ({ x: 0, y: 180, width: 320, height: 24 }),
+  });
+
+  const page = {
+    ...pageWithLocators(
+      {
+        ".puzzle-captcha-container": block,
+        "#puzzle-captcha-btn": slider,
+        ".puzzle-captcha-slider": track,
+        ".puzzle-captcha-result": resultOverlay,
+        "#nocaptcha": block,
+        "#baxia-punish": block,
+      },
+      baxiaFrame(locator(), locator()),
+      {
+        move: async () => undefined,
+        down: async () => {
+          downCalls++;
+          resultVisible = false;
+        },
+        up: async () => {
+          upCalls++;
+          resultVisible = true;
+        },
+      } as unknown as Page["mouse"],
+    ),
+    url: () => "https://chat.qwen.ai/api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc",
+    evaluate: async () => ({
+      ok: true,
+      offsetX: 139,
+      naturalWidth: 320,
+    }),
+  } as unknown as Page;
+
+  const captured = captureWarnings();
+  try {
+    const solved = await solveVisibleCaptcha(page, {
+      maxAttempts: 3,
+      waitForMs: 500,
+      retryDelayMs: 0,
+      settleMs: 50,
+    });
+
+    assert.equal(solved, false);
+    assert.equal(downCalls, 3, "must run exactly maxAttempts=3 drags, not duplicate into 6");
+    assert.equal(upCalls, 3);
+    const failedWarnings = captured.warnings.filter((w) =>
+      w.startsWith("❌ [Captcha] aliyun_solve_failed"),
+    );
+    assert.equal(
+      failedWarnings.length,
+      1,
+      `expected single aliyun_solve_failed warning, got ${failedWarnings.length}`,
+    );
+  } finally {
+    captured.restore();
+  }
+});
+
+test("solveAliyunWafCaptcha calibrates proportional slider ratio mid-drag to hit exact cutout", async () => {
+  // Background is 320px wide, cutout sits at x=200.
+  // Widget scales slider motion 0.80x relative to pointer travel (250px pointer = 200px piece).
+  // Static 200px drag would only reach pieceLeft=160px and fail; mid-drag feedback fixes it.
+  const RATIO = 0.8;
+  const TARGET_PIECE_LEFT = 200;
+  let challengeVisible = true;
+  let mouseX = 24;
+  let dragStartX: number | null = null;
+  let pieceLeftCss = 0;
+  let attempts = 0;
+  const dragXs: number[] = [];
+
+  const inShape = (px: number, py: number) =>
+    px >= 6 && px <= 43 && py >= 70 && py <= 108;
+  const bgWidth = 320;
+  const bgHeight = 180;
+  const pieceWidth = 50;
+  const pieceHeight = 180;
+  const bgData = new Uint8ClampedArray(bgWidth * bgHeight * 4);
+  for (let y = 0; y < bgHeight; y++) {
+    for (let x = 0; x < bgWidth; x++) {
+      const g = inShape(x - TARGET_PIECE_LEFT, y) ? 60 : 190;
+      const idx = (y * bgWidth + x) * 4;
+      bgData[idx] = g;
+      bgData[idx + 1] = g;
+      bgData[idx + 2] = g;
+      bgData[idx + 3] = 255;
+    }
+  }
+  const pcData = new Uint8ClampedArray(pieceWidth * pieceHeight * 4);
+  for (let y = 0; y < pieceHeight; y++) {
+    for (let x = 0; x < pieceWidth; x++) {
+      const idx = (y * pieceWidth + x) * 4;
+      pcData[idx] = 128;
+      pcData[idx + 1] = 128;
+      pcData[idx + 2] = 128;
+      pcData[idx + 3] = inShape(x, y) ? 255 : 0;
+    }
+  }
+
+  const fakeBg = {
+    complete: true,
+    naturalWidth: bgWidth,
+    naturalHeight: bgHeight,
+    clientHeight: bgHeight,
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      width: bgWidth,
+      height: bgHeight,
+    }),
+  };
+  const fakePiece = {
+    complete: true,
+    naturalWidth: pieceWidth,
+    naturalHeight: pieceHeight,
+    parentElement: { style: { top: "0px" } },
+    getBoundingClientRect: () => ({
+      left: pieceLeftCss,
+      top: 0,
+      width: pieceWidth,
+      height: pieceHeight,
+    }),
+  };
+
+  const block = locator({ isVisible: async () => challengeVisible });
+  const slider = locator({
+    isVisible: async () => challengeVisible,
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 0, y: 180, width: 48, height: 34 }),
+  });
+  const track = locator({
+    boundingBox: async () => ({ x: 0, y: 180, width: 320, height: 24 }),
+  });
+
+  const page = {
+    ...pageWithLocators(
+      {
+        ".puzzle-captcha-container": block,
+        "#puzzle-captcha-btn": slider,
+        ".puzzle-captcha-slider": track,
+      },
+      baxiaFrame(locator(), locator()),
+      {
+        move: async (x: number) => {
+          mouseX = x;
+          if (dragStartX !== null) {
+            dragXs.push(x);
+            pieceLeftCss = Math.max(0, (mouseX - dragStartX) * RATIO);
+          }
+        },
+        down: async () => {
+          attempts++;
+          dragStartX = mouseX;
+        },
+        up: async () => {
+          dragStartX = null;
+          if (Math.abs(pieceLeftCss - TARGET_PIECE_LEFT) <= 2) {
+            challengeVisible = false;
+          }
+        },
+      } as unknown as Page["mouse"],
+    ),
+    url: () => "https://chat.qwen.ai/_____tmd_____/punish?x5secdata=abc",
+    evaluate: async (fn: () => Promise<unknown>) => {
+      const prevDoc = (globalThis as Record<string, unknown>).document;
+      (globalThis as Record<string, unknown>).document = {
+        getElementById: (id: string) =>
+          id === "puzzle-captcha-question-img" ? fakeBg : null,
+        querySelector: (sel: string) =>
+          sel.includes("puzzle") ? fakePiece : fakeBg,
+        createElement: () => {
+          let drawn = bgData;
+          return {
+            id: "",
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              drawImage: (img: unknown) => {
+                drawn = img === fakePiece ? pcData : bgData;
+              },
+              getImageData: () => ({ data: drawn }),
+            }),
+          };
+        },
+      };
+      try {
+        return await fn();
+      } finally {
+        if (prevDoc === undefined) {
+          delete (globalThis as Record<string, unknown>).document;
+        } else {
+          (globalThis as Record<string, unknown>).document = prevDoc;
+        }
+      }
+    },
+  } as unknown as Page;
+
+  const solved = await solveAliyunWafCaptcha(page, {
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    settleMs: 50,
+    waitForMs: 0,
+  });
+
+  assert.equal(solved, true, "closed-loop calibration must align piece with hole");
+  assert.equal(attempts, 1, "must solve on first attempt");
+  assert.ok(
+    Math.abs(pieceLeftCss - TARGET_PIECE_LEFT) <= 2,
+    `expected pieceLeftCss near ${TARGET_PIECE_LEFT}, got ${pieceLeftCss}`,
+  );
+  const expectedPointerEnd = 24 + TARGET_PIECE_LEFT / RATIO; // 274
+  for (const x of dragXs) {
+    assert.ok(x <= expectedPointerEnd + 1, `unexpected overshoot past ${expectedPointerEnd}: ${x}`);
+  }
 });

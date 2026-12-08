@@ -185,7 +185,28 @@ interface AliyunPuzzleOffset {
   ok: boolean;
   offsetX?: number;
   naturalWidth?: number;
+  bgWidthCss?: number;
+  pieceLeftCss?: number;
+  targetPieceLeftCss?: number;
   reason?: string;
+}
+
+async function readAliyunPieceLeft(page: Page): Promise<number | null> {
+  if (typeof page.evaluate !== "function") return null;
+  return page
+    .evaluate((): number | null => {
+      const piece = document.querySelector(
+        ".puzzle-captcha-puzzle img, #aliyunCaptcha-puzzle, #puzzle-captcha-puzzle img",
+      ) as HTMLElement | null;
+      if (!piece || typeof piece.getBoundingClientRect !== "function") {
+        return null;
+      }
+      const rect = piece.getBoundingClientRect();
+      return typeof rect.left === "number" && isFinite(rect.left)
+        ? rect.left
+        : null;
+    })
+    .catch(() => null);
 }
 
 async function findVisibleLocatorWithin(
@@ -594,10 +615,23 @@ export async function computeAliyunPuzzleOffset(
       if (bestScore <= 0) {
         return { ok: false, reason: "no matching hole edge" };
       }
+      const bgWidthCss =
+        bgRect && bgRect.width > 0 ? bgRect.width : width;
+      const pieceLeftCss =
+        pieceRect && typeof pieceRect.left === "number" && isFinite(pieceRect.left)
+          ? pieceRect.left
+          : undefined;
+      const targetPieceLeftCss =
+        bgRect && bgWidthCss > 0
+          ? bgRect.left + (bestLeft * bgWidthCss) / width
+          : undefined;
       return {
         ok: true,
         offsetX: Math.max(0, Math.round(bestLeft - initialLeft)),
         naturalWidth: width,
+        bgWidthCss,
+        pieceLeftCss,
+        targetPieceLeftCss,
       };
     } catch (error) {
       return {
@@ -714,7 +748,11 @@ async function solveAliyunWafCaptchaUnlocked(
             reason: lastReason,
           });
         } else {
-          const scale = trackBox.width / offset.naturalWidth;
+          const renderedWidth =
+            typeof offset.bgWidthCss === "number" && offset.bgWidthCss > 0
+              ? offset.bgWidthCss
+              : trackBox.width;
+          const scale = renderedWidth / offset.naturalWidth;
           const dragDistance = Math.round(offset.offsetX * scale);
           logBaxiaCaptcha("aliyun_geometry", {
             attempt,
@@ -727,12 +765,47 @@ async function solveAliyunWafCaptchaUnlocked(
           } else {
             const startX = sliderBox.x + sliderBox.width / 2;
             const startY = sliderBox.y + sliderBox.height / 2;
+            const initialPieceLeftCss = offset.pieceLeftCss;
+            const targetPieceLeftCss = offset.targetPieceLeftCss;
+            const maxRailEndX =
+              startX +
+              Math.max(
+                trackBox.width - sliderBox.width,
+                dragDistance,
+              );
+
             await humanDrag(
               page,
               startX,
               startY,
               startX + dragDistance,
               startY,
+              {
+                overshoot: false,
+                adjustTargetX:
+                  typeof initialPieceLeftCss === "number" &&
+                  typeof targetPieceLeftCss === "number"
+                    ? async ({ currentX }) => {
+                        const pointerMoved = currentX - startX;
+                        if (pointerMoved < 10) return null;
+                        const livePieceLeft = await readAliyunPieceLeft(page);
+                        if (typeof livePieceLeft !== "number") return null;
+                        const pieceMoved = livePieceLeft - initialPieceLeftCss;
+                        if (pieceMoved <= 2) return null;
+                        const ratio = Math.max(
+                          0.4,
+                          Math.min(2.5, pieceMoved / pointerMoved),
+                        );
+                        const remainingPiece =
+                          targetPieceLeftCss - livePieceLeft;
+                        const correctedX = currentX + remainingPiece / ratio;
+                        return Math.max(
+                          startX,
+                          Math.min(maxRailEndX, Math.round(correctedX)),
+                        );
+                      }
+                    : undefined,
+              },
             );
             if (await waitForAliyunSolved(page, block, settleMs)) {
               logBaxiaCaptcha(
@@ -799,14 +872,29 @@ export async function solveVisibleCaptcha(
   const deadline = Date.now() + totalWaitMs;
 
   while (true) {
-    // 1. Try Aliyun jigsaw first (probe without waiting or up to 500ms)
-    if (await solveAliyunWafCaptcha(page, { ...options, waitForMs: 500 })) {
-      return true;
+    // Detect which challenge is present first, then run its solver ONCE.
+    // Never fall through from a failed Aliyun puzzle into solveBaxiaCaptcha,
+    // because #baxia-punish matches the same page and would re-run Aliyun
+    // a second time (burning 6 attempts instead of 3).
+    const aliyunDetected = await findVisibleLocator(
+      page,
+      ALIYUN_WAF_BLOCK_SELECTORS,
+    );
+    if (aliyunDetected) {
+      return await withCaptchaMouseLock(() =>
+        solveAliyunWafCaptchaUnlocked(page, options, aliyunDetected),
+      );
     }
 
-    // 2. Try Baxia NC slider
-    if (await solveBaxiaCaptcha(page, { ...options, waitForMs: 500 })) {
-      return true;
+    const baxiaDetected = await detectBaxiaChallenge(page, 0);
+    if (baxiaDetected) {
+      return await withCaptchaMouseLock(() =>
+        solveBaxiaCaptchaUnlocked(
+          page,
+          { ...options, waitForMs: 0 },
+          baxiaDetected,
+        ),
+      );
     }
 
     if (Date.now() >= deadline) break;
@@ -1007,6 +1095,11 @@ export async function solveBaxiaCaptcha(
 async function solveBaxiaCaptchaUnlocked(
   page: Page,
   options: BaxiaSolverOptions = {},
+  preDetected?: {
+    dialogLocator: Locator;
+    contentLocator: Locator;
+    target: BaxiaChallengeTarget;
+  } | null,
 ): Promise<boolean> {
   const waitForMs = Math.max(0, options.waitForMs ?? 0);
   const maxAttempts = Math.max(
@@ -1023,7 +1116,8 @@ async function solveBaxiaCaptchaUnlocked(
     options.sliderTimeoutMs ?? DEFAULT_SLIDER_TIMEOUT_MS,
   );
 
-  const detected = await detectBaxiaChallenge(page, waitForMs);
+  const detected =
+    preDetected ?? (await detectBaxiaChallenge(page, waitForMs));
   if (!detected) return false;
 
   const scope = detected.target.iframeSelector ? "iframe" : "top_level";

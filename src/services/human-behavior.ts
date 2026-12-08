@@ -53,6 +53,16 @@ export interface DragOptions {
    * jigsaw slots, harmful when dragging a Baxia NoCaptcha bar to a hard rail end).
    */
   overshoot?: boolean;
+  /**
+   * Optional mid-drag calibration hook invoked once at ~60% of the initial
+   * distance while `mouse.down()` is held. Returns an updated viewport `targetX`
+   * based on live DOM feedback (e.g. actual puzzle piece displacement).
+   */
+  adjustTargetX?: (info: {
+    startX: number;
+    currentX: number;
+    plannedEndX: number;
+  }) => Promise<number | null | undefined>;
 }
 
 /**
@@ -144,16 +154,54 @@ export async function humanDrag(
   await sleep(logNormalDelay(120, 0.5));
 
   try {
-    for (const sample of buildDragTrajectory(
+    const samples = buildDragTrajectory(
       startX,
       startY,
       endX,
       endY,
       Math.random,
       options,
-    )) {
-      await sleep(sample.delayMs);
-      await page.mouse.move(sample.x, sample.y, { steps: 1 });
+    );
+    const totalDistance = Math.hypot(endX - startX, endY - startY);
+
+    if (options.adjustTargetX && totalDistance >= 24 && samples.length >= 10) {
+      const splitIndex = Math.max(4, Math.floor(samples.length * 0.6));
+      let currentX = startX;
+      let currentY = startY;
+      for (let i = 0; i < splitIndex; i++) {
+        const sample = samples[i]!;
+        await sleep(sample.delayMs);
+        await page.mouse.move(sample.x, sample.y, { steps: 1 });
+        currentX = sample.x;
+        currentY = sample.y;
+      }
+
+      const adjusted = await options
+        .adjustTargetX({ startX, currentX, plannedEndX: endX })
+        .catch(() => null);
+      const finalEndX =
+        typeof adjusted === "number" && Number.isFinite(adjusted)
+          ? adjusted
+          : endX;
+
+      const remainingDistance = Math.abs(finalEndX - currentX);
+      const tailSteps = Math.max(8, Math.min(24, Math.round(remainingDistance / 6)));
+      for (let step = 1; step <= tailSteps; step++) {
+        const progress = step / tailSteps;
+        const eased = 1 - Math.pow(1 - progress, 2);
+        const targetX = currentX + (finalEndX - currentX) * eased;
+        const targetY =
+          currentY + (endY - currentY) * eased + gaussianNoise() * 0.8;
+        await sleep(logNormalDelay(16, 0.4));
+        await page.mouse.move(targetX, targetY, { steps: 1 });
+      }
+      await sleep(logNormalDelay(18, 0.3));
+      await page.mouse.move(finalEndX, endY, { steps: 1 });
+    } else {
+      for (const sample of samples) {
+        await sleep(sample.delayMs);
+        await page.mouse.move(sample.x, sample.y, { steps: 1 });
+      }
     }
     // Dwell before release — humans verify the handle is in place.
     await sleep(logNormalDelay(220, 0.5));
