@@ -17,6 +17,6 @@ export function getAppVersion(): string {
       }
     }
   } catch {}
-  cachedVersion = "v1.8.0";
+  cachedVersion = "v1.8.1";
   return cachedVersion;
 }
