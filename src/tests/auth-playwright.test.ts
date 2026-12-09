@@ -574,3 +574,209 @@ test("getBasicHeaders: fails fast when account is in WafChallenge quarantine", a
     unregisterPlaywrightAccountForTests(accountId);
   }
 });
+
+test("captureQwenHeaders pauses capture deadline while clearing visible challenges", async () => {
+  const { captureQwenHeaders } = await import("../services/playwright.ts");
+  let routeHandler: ((route: any, request: any) => Promise<void>) | undefined;
+  let modalDismissed = false;
+
+  const modalBtn = {
+    first: () => modalBtn,
+    isVisible: async () => {
+      if (modalDismissed) return false;
+      // Delay longer than remaining capture budget after openChatPage (~2000ms)
+      // to confirm the capture deadline timer and budget pause during clearVisibleChallenge.
+      await new Promise((r) => setTimeout(r, 900));
+      modalDismissed = true;
+      return true;
+    },
+    click: async () => {},
+  };
+  const inputLoc = {
+    first: () => inputLoc,
+    waitFor: async () => undefined,
+    focus: async () => {},
+  };
+  const invisibleLoc = {
+    first: () => invisibleLoc,
+    isVisible: async () => false,
+    waitFor: async () => undefined,
+  };
+
+  const page = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async (_pat: string, handler: any) => {
+      routeHandler = handler;
+    },
+    unroute: async () => {},
+    goto: async () => {},
+    locator: (sel: string) => {
+      if (sel.includes("ant-modal-close")) return modalBtn;
+      if (sel.includes("textarea")) return inputLoc;
+      return invisibleLoc;
+    },
+    frameLocator: () => ({ locator: () => invisibleLoc }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    $: async () => null,
+    keyboard: {
+      press: async () => {
+        if (routeHandler) {
+          await routeHandler(
+            { abort: async () => {}, continue: async () => {} },
+            {
+              headers: () => ({
+                cookie: "token=hdr-tok-ok",
+                "user-agent": "Mozilla/5.0",
+                "bx-v": "2.5.36",
+              }),
+              postData: () => null,
+            },
+          );
+        }
+      },
+    },
+  };
+
+  await captureQwenHeaders("test-header-pause-timer", page as any, 2_700, 1_000);
+  assert.equal(modalDismissed, true);
+});
+
+test("captureQwenHeaders does not force UI re-login when silent token refresh succeeds off auth URL", async () => {
+  const {
+    captureQwenHeaders,
+    registerPlaywrightAccountForTests,
+    unregisterPlaywrightAccountForTests,
+    resetRefreshTokenBackoffForTests,
+  } = await import("../services/playwright.ts");
+  const { saveAuthSession, deleteAuthSession } = await import("../core/database.ts");
+
+  const accountId = "test-header-silent-refresh-skip-relogin";
+  resetRefreshTokenBackoffForTests();
+
+  const headerPayload = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+  const validExpPayload = Buffer.from(
+    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 900 }),
+  ).toString("base64url");
+  const refreshedJwt = `${headerPayload}.${validExpPayload}.sig`;
+
+  saveAuthSession(accountId, {
+    cookie: "token=expired",
+    userAgent: "Mozilla/5.0",
+    bxV: "2.5.36",
+    refreshToken: "refresh-secret-token",
+    tokenExpiresAt: Math.floor(Date.now() / 1000) - 60,
+    capturedAt: Date.now(),
+  });
+
+  let routeHandler: ((route: any, request: any) => Promise<void>) | undefined;
+  let sendCount = 0;
+
+  const inputLoc = {
+    first: () => inputLoc,
+    waitFor: async () => undefined,
+    focus: async () => {},
+  };
+  const invisibleLoc = {
+    first: () => invisibleLoc,
+    isVisible: async () => false,
+    waitFor: async () => undefined,
+  };
+
+  const mockPage: any = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async (_pat: string, handler: any) => {
+      routeHandler = handler;
+    },
+    unroute: async () => {},
+    goto: async () => {},
+    locator: (sel: string) => (sel.includes("textarea") ? inputLoc : invisibleLoc),
+    frameLocator: () => ({ locator: () => invisibleLoc }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    $: async () => null,
+    context: () => ({
+      cookies: async () => [
+        { name: "refresh_token", value: "refresh-secret-token", domain: ".qwen.ai", path: "/" },
+      ],
+      addCookies: async () => {},
+    }),
+    evaluate: async (fn: any, arg?: any) => {
+      const fnStr = String(fn);
+      if (fnStr.includes("/api/v1/auths/")) {
+        // Simulate transient false-negative auth probe despite valid refreshed session
+        return false;
+      }
+      if (fnStr.includes("auths/refresh")) {
+        return await fn(arg);
+      }
+      return undefined;
+    },
+    keyboard: {
+      press: async () => {
+        sendCount++;
+        // Attempt 1 produces no completion request -> attempt 2 hits isSuspectedGuest
+        if (sendCount >= 2 && routeHandler) {
+          await routeHandler(
+            { abort: async () => {}, continue: async () => {} },
+            {
+              headers: () => ({
+                cookie: `token=${refreshedJwt}`,
+                "user-agent": "Mozilla/5.0",
+                "bx-v": "2.5.36",
+              }),
+              postData: () => null,
+            },
+          );
+        }
+      },
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  const origStorage = (globalThis as any).localStorage;
+  const memStore = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => memStore.get(k) ?? null,
+    setItem: (k: string, v: string) => memStore.set(k, String(v)),
+    removeItem: (k: string) => memStore.delete(k),
+  };
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.includes("auths/refresh")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          token: refreshedJwt,
+          refresh_token: "refresh-secret-token",
+          data: {
+            token: refreshedJwt,
+            refresh_token: "refresh-secret-token",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return origFetch(input, init);
+  }) as any;
+
+  registerPlaywrightAccountForTests(accountId, mockPage, Date.now());
+  try {
+    // No stored password for accountId: previously, isPageLoggedIn(page, 2000)
+    // returning false after a successful refreshAccountToken threw
+    // "re-login after session expiry" / "no credentials available".
+    await captureQwenHeaders(accountId, mockPage, 10_000, 40);
+    assert.equal(sendCount, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = origStorage;
+    resetRefreshTokenBackoffForTests();
+    unregisterPlaywrightAccountForTests(accountId);
+    deleteAuthSession(accountId);
+  }
+});

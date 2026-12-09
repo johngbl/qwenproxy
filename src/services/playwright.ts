@@ -603,10 +603,15 @@ const CHAT_INPUT_ACTION_TIMEOUT_MS = 10_000;
  */
 async function clearVisibleChallenge(page: Page): Promise<void> {
   if (page.isClosed()) return;
+  const currentUrl = typeof page.url === "function" ? page.url() : "";
+  const isPunishChallengePage =
+    currentUrl.includes("_____tmd_____") || currentUrl.includes("punish");
   // 1. Solve a slider/jigsaw challenge if present (Baxia NC or Aliyun WAF)
   if (config.captcha.enabled) {
     await solveVisibleCaptcha(page, {
-      waitForMs: 0,
+      waitForMs: isPunishChallengePage
+        ? Math.min(5_000, config.captcha.timeoutMs)
+        : 0,
       maxAttempts: config.captcha.maxAttempts,
       retryDelayMs: config.captcha.retryDelayMs,
       settleMs: config.captcha.settleMs,
@@ -711,9 +716,57 @@ export function getStealthScript(profile: FingerprintProfile): string {
         };
       }
 
-      const canvasRng = mulberry32(PROFILE.canvasNoiseSeed);
       const audioRng = mulberry32(PROFILE.audioNoiseSeed);
-      const webglRng = mulberry32(PROFILE.webglNoiseSeed);
+
+      function isPunishChallengeContext() {
+        try {
+          const href = ((window.location && window.location.href) || "").toLowerCase();
+          if (
+            href.includes("_____tmd_____") ||
+            href.includes("/punish") ||
+            href.includes("x5secdata=")
+          ) {
+            return true;
+          }
+          return Boolean(
+            document.querySelector?.(
+              "#baxia-dialog, #baxia-punish, #nocaptcha, punish-component, [class*='puzzle-captcha'], [class*='scratch-captcha']",
+            ),
+          );
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function applyWebglReadPixelsNoise(gl, width, height, pixels) {
+        if (!pixels || isPunishChallengeContext()) return;
+        const canvas = gl && gl.canvas;
+        if (canvas) {
+          const id = (canvas.id || "").toLowerCase();
+          const cls = (canvas.className || "").toLowerCase();
+          if (
+            id.includes("baxia") ||
+            id.includes("nc_") ||
+            id.includes("captcha") ||
+            id.includes("punish") ||
+            id.includes("nocaptcha") ||
+            cls.includes("baxia") ||
+            cls.includes("nc_") ||
+            cls.includes("captcha") ||
+            cls.includes("puzzle-captcha") ||
+            cls.includes("scratch-captcha")
+          ) {
+            return;
+          }
+        }
+        const rng = mulberry32((PROFILE.webglNoiseSeed ^ ((width | 0) << 16) ^ (height | 0)) | 0);
+        const maxPixels = Math.min(pixels.length, 10000);
+        for (let i = 0; i < maxPixels; i++) {
+          if (rng() < 0.03) {
+            pixels[i] = Math.min(255, Math.max(0, pixels[i] + (rng() > 0.5 ? 1 : -1)));
+          }
+        }
+      }
 
       // --- Function.prototype.toString spoofing via WeakSet ---
       const nativeToString = Function.prototype.toString;
@@ -899,14 +952,7 @@ export function getStealthScript(profile: FingerprintProfile): string {
       const _readPixels = WebGLRenderingContext.prototype.readPixels;
       WebGLRenderingContext.prototype.readPixels = function(x, y, width, height, format, type, pixels) {
         _readPixels.apply(this, arguments);
-        if (pixels) {
-          const maxPixels = Math.min(pixels.length, 10000);
-          for (let i = 0; i < maxPixels; i++) {
-            if (webglRng() < 0.03) {
-              pixels[i] = Math.min(255, Math.max(0, pixels[i] + (webglRng() > 0.5 ? 1 : -1)));
-            }
-          }
-        }
+        applyWebglReadPixelsNoise(this, width, height, pixels);
       };
       spoofedFunctions.add(WebGLRenderingContext.prototype.readPixels);
 
@@ -914,14 +960,7 @@ export function getStealthScript(profile: FingerprintProfile): string {
         const _readPixels2 = WebGL2RenderingContext.prototype.readPixels;
         WebGL2RenderingContext.prototype.readPixels = function(x, y, width, height, format, type, pixels) {
           _readPixels2.apply(this, arguments);
-          if (pixels) {
-            const maxPixels = Math.min(pixels.length, 10000);
-            for (let i = 0; i < maxPixels; i++) {
-              if (webglRng() < 0.03) {
-                pixels[i] = Math.min(255, Math.max(0, pixels[i] + (webglRng() > 0.5 ? 1 : -1)));
-              }
-            }
-          }
+          applyWebglReadPixelsNoise(this, width, height, pixels);
         };
         spoofedFunctions.add(WebGL2RenderingContext.prototype.readPixels);
       }
@@ -1014,9 +1053,11 @@ export function getStealthScript(profile: FingerprintProfile): string {
         const _toDataURL = HTMLCanvasElement.prototype.toDataURL;
         const _toBlob = HTMLCanvasElement.prototype.toBlob;
         const _getImageData = CanvasRenderingContext2D.prototype.getImageData;
+        const noisyCanvases = new WeakSet();
 
         function isCaptchaCanvas(canvas) {
           try {
+            if (isPunishChallengeContext()) return true;
             if (!canvas) return false;
             const id = (canvas.id || "").toLowerCase();
             const cls = (canvas.className || "").toLowerCase();
@@ -1025,10 +1066,17 @@ export function getStealthScript(profile: FingerprintProfile): string {
               id.includes("nc_") ||
               id.includes("captcha") ||
               id.includes("punish") ||
+              id.includes("nocaptcha") ||
               cls.includes("baxia") ||
               cls.includes("nc_") ||
               cls.includes("captcha") ||
-              Boolean(canvas.closest?.("#baxia-dialog, #baxia-punish, [class*='baxia'], [class*='nc_'], .auth-layout"))
+              cls.includes("puzzle-captcha") ||
+              cls.includes("scratch-captcha") ||
+              Boolean(
+                canvas.closest?.(
+                  "#baxia-dialog, #baxia-punish, #nocaptcha, punish-component, [class*='baxia'], [class*='nc_'], [class*='puzzle-captcha'], [class*='scratch-captcha'], .auth-layout",
+                ),
+              )
             );
           } catch(e) {
             return false;
@@ -1037,9 +1085,10 @@ export function getStealthScript(profile: FingerprintProfile): string {
 
         function addNoise(canvas) {
           try {
-            if (isCaptchaCanvas(canvas)) return;
+            if (isCaptchaCanvas(canvas) || noisyCanvases.has(canvas)) return;
             const ctx = canvas.getContext('2d');
             if (!ctx) return;
+            noisyCanvases.add(canvas);
             const style = ctx.fillStyle;
             ctx.fillStyle = 'rgba(255,255,255,0.01)';
             ctx.fillRect(0, 0, 1, 1);
@@ -1064,13 +1113,14 @@ export function getStealthScript(profile: FingerprintProfile): string {
           if (isCaptchaCanvas(this.canvas)) {
             return imageData;
           }
+          const rng = mulberry32((PROFILE.canvasNoiseSeed ^ ((w | 0) << 16) ^ (h | 0)) | 0);
           const data = imageData.data;
           const maxPixels = Math.min(data.length / 4, 2500);
           for (let i = 0; i < maxPixels * 4; i += 4) {
-            if (canvasRng() < 0.05) {
-              data[i] = Math.min(255, Math.max(0, data[i] + (canvasRng() > 0.5 ? 1 : -1)));
-              data[i+1] = Math.min(255, Math.max(0, data[i+1] + (canvasRng() > 0.5 ? 1 : -1)));
-              data[i+2] = Math.min(255, Math.max(0, data[i+2] + (canvasRng() > 0.5 ? 1 : -1)));
+            if (rng() < 0.05) {
+              data[i] = Math.min(255, Math.max(0, data[i] + (rng() > 0.5 ? 1 : -1)));
+              data[i+1] = Math.min(255, Math.max(0, data[i+1] + (rng() > 0.5 ? 1 : -1)));
+              data[i+2] = Math.min(255, Math.max(0, data[i+2] + (rng() > 0.5 ? 1 : -1)));
             }
           }
           return imageData;
@@ -3652,7 +3702,7 @@ export async function captureQwenHeaders(
       let lastAttemptInputMissing = false;
       let graceTimeoutCount = 0;
       let wakeTriggerLoop: (() => void) | undefined;
-      const deadline = Date.now() + timeoutMs;
+      let deadline = Date.now() + timeoutMs;
       const remainingBudgetMs = () => deadline - Date.now();
 
       cleanupRoute = async () => {
@@ -3909,8 +3959,17 @@ export async function captureQwenHeaders(
     /** Type the probe message and send it, then wait out the grace window. */
     const triggerSend = async (attempt: number) => {
       if (settled || page.isClosed()) return;
+      // Pause the header-capture timeout while actively clearing a visible captcha
+      // so the overall timer does not close/reset the page mid-drag.
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = undefined;
+      }
+      const challengeStartedAt = Date.now();
       await clearVisibleChallenge(page);
       if (settled || page.isClosed()) return;
+      deadline += Math.max(0, Date.now() - challengeStartedAt);
+      armOverallDeadline();
 
       if (attempt === 1 && typeof page.context === "function") {
         try {
@@ -3933,6 +3992,7 @@ export async function captureQwenHeaders(
       if (isSuspectedGuest) {
         // Try fast silent token refresh first using the 30-day refresh_token in-page (~200ms)
         const silentRefresh = await refreshAccountToken(accountId);
+        let refreshedLoggedIn = false;
         if (silentRefresh.success) {
           console.log(
             `⚡ [Playwright] Token refreshed silently during header capture for ${accountId}`,
@@ -3944,12 +4004,14 @@ export async function captureQwenHeaders(
             });
             await sleep(1500);
           }
-          if (await isPageLoggedIn(page, 5000)) {
+          refreshedLoggedIn = await isPageLoggedIn(page, 6000);
+          if (refreshedLoggedIn) {
             armOverallDeadline();
           }
         }
 
-        const stillSuspected = !silentRefresh.success || !(await isPageLoggedIn(page, 2000));
+        const stillSuspected =
+          !silentRefresh.success || (!refreshedLoggedIn && isAuthUrl);
         if (stillSuspected) {
           const { getAccountCredentials } = await import("../core/accounts.ts");
           const creds = getAccountCredentials(accountId);

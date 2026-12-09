@@ -1765,6 +1765,7 @@ async function tryCreateStreamWithRetry(
 			}
 		}
 
+		let cooldownAppliedForAttempt = false;
 		if (policy.reason === "account_initialization_failed") {
 			const cooldownMs = policy.accountCooldownMs ?? 0;
 			if (cooldownMs > 0) {
@@ -1777,6 +1778,7 @@ async function tryCreateStreamWithRetry(
 					cooldownMs,
 					policy.accountCooldownReason,
 				);
+				cooldownAppliedForAttempt = true;
 			} else {
 				console.warn(
 					`⚠️  [Chat] Account auth expired/retryable | ${currentAccountEmail} | rotating without cooldown`,
@@ -1819,7 +1821,7 @@ async function tryCreateStreamWithRetry(
 				console.warn(
 					`🔄 [Chat] Switching account after ${policy.reason} | ${currentAccountEmail} -> ${maskEmail(nextAccount.email)}`,
 				);
-				if ((policy.accountCooldownMs ?? 0) > 0) {
+				if ((policy.accountCooldownMs ?? 0) > 0 && !cooldownAppliedForAttempt) {
 					if (isModelScopedQuotaError(err)) {
 						markAccountModelLimited(
 							currentAccountId,

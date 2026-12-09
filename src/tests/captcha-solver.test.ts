@@ -1322,3 +1322,253 @@ test("solveAliyunWafCaptcha calibrates proportional slider ratio mid-drag to hit
     assert.ok(x <= expectedPointerEnd + 1, `unexpected overshoot past ${expectedPointerEnd}: ${x}`);
   }
 });
+
+test("computeAliyunPuzzleOffset waits for delayed naturalWidth hydration instead of failing immediately", async () => {
+  const width = 320;
+  const height = 180;
+  const pieceWidth = 50;
+  const pieceHeight = 50;
+  const cutoutLeft = 140;
+  const pieceTop = 60;
+
+  const bgBuf = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const inHole =
+        x >= cutoutLeft &&
+        x < cutoutLeft + pieceWidth &&
+        y >= pieceTop &&
+        y < pieceTop + pieceHeight;
+      const v = inHole ? 25 : 150;
+      const i = (y * width + x) * 4;
+      bgBuf[i] = v;
+      bgBuf[i + 1] = v;
+      bgBuf[i + 2] = v;
+      bgBuf[i + 3] = 255;
+    }
+  }
+  const pieceBuf = new Uint8ClampedArray(pieceWidth * pieceHeight * 4);
+  for (let y = 0; y < pieceHeight; y++) {
+    for (let x = 0; x < pieceWidth; x++) {
+      const i = (y * pieceWidth + x) * 4;
+      pieceBuf[i] = 150;
+      pieceBuf[i + 1] = 150;
+      pieceBuf[i + 2] = 150;
+      pieceBuf[i + 3] = 255;
+    }
+  }
+
+  // Simulate DOM quirk where img.complete is true before naturalWidth decodes
+  const bgEl: any = {
+    complete: true,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 480, top: 150, width, height }),
+  };
+  const pieceEl: any = {
+    complete: true,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    addEventListener: () => {},
+    parentElement: { style: { top: `${pieceTop}px`, left: "0px" } },
+    getBoundingClientRect: () => ({ left: 480, top: 150 + pieceTop, width: pieceWidth, height: pieceHeight }),
+  };
+  const timer = setTimeout(() => {
+    bgEl.naturalWidth = width;
+    bgEl.naturalHeight = height;
+    pieceEl.naturalWidth = pieceWidth;
+    pieceEl.naturalHeight = pieceHeight;
+  }, 120);
+
+  const prevDoc = (globalThis as any).document;
+  (globalThis as any).document = {
+    getElementById: (id: string) => (id === "puzzle-captcha-question-img" ? bgEl : null),
+    querySelector: (sel: string) =>
+      sel.includes("puzzle img") ? pieceEl : pieceEl.parentElement,
+    createElement: () => ({
+      id: "",
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage(img: any) {
+          (this as any)._img = img;
+        },
+        getImageData() {
+          return { data: (this as any)._img === bgEl ? bgBuf : pieceBuf };
+        },
+      }),
+    }),
+  };
+
+  try {
+    const mockPage = {
+      evaluate: async (fn: () => any) => await fn(),
+    } as unknown as Page;
+
+    const offset = await computeAliyunPuzzleOffset(mockPage);
+    assert.equal(offset.ok, true);
+    assert.ok(
+      typeof offset.offsetX === "number" &&
+        Math.abs(offset.offsetX - cutoutLeft) <= 3,
+      `expected offset near ${cutoutLeft}, got ${offset.offsetX}`,
+    );
+  } finally {
+    clearTimeout(timer);
+    if (prevDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDoc;
+  }
+});
+
+test("solveAliyunWafCaptcha skips adjustTargetX rescaling when piece has active CSS transition", async () => {
+  const width = 320;
+  const height = 180;
+  const pieceWidth = 50;
+  const pieceHeight = 50;
+  const cutoutLeft = 110;
+  const pieceTop = 50;
+
+  const bgBuf = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const inHole =
+        x >= cutoutLeft &&
+        x < cutoutLeft + pieceWidth &&
+        y >= pieceTop &&
+        y < pieceTop + pieceHeight;
+      const v = inHole ? 20 : 160;
+      const i = (y * width + x) * 4;
+      bgBuf[i] = v;
+      bgBuf[i + 1] = v;
+      bgBuf[i + 2] = v;
+      bgBuf[i + 3] = 255;
+    }
+  }
+  const pieceBuf = new Uint8ClampedArray(pieceWidth * pieceHeight * 4);
+  for (let i = 0; i < pieceWidth * pieceHeight * 4; i += 4) {
+    pieceBuf[i] = 160;
+    pieceBuf[i + 1] = 160;
+    pieceBuf[i + 2] = 160;
+    pieceBuf[i + 3] = 255;
+  }
+
+  let pieceLeftCss = 480;
+  const dragXs: number[] = [];
+  let attempts = 0;
+
+  const bgEl: any = {
+    complete: true,
+    naturalWidth: width,
+    naturalHeight: height,
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 480, top: 150, width, height }),
+  };
+  const pieceWrap: any = { style: { top: `${pieceTop}px`, left: "0px" } };
+  const pieceEl: any = {
+    complete: true,
+    naturalWidth: pieceWidth,
+    naturalHeight: pieceHeight,
+    addEventListener: () => {},
+    parentElement: pieceWrap,
+    getBoundingClientRect: () => ({
+      left: pieceLeftCss,
+      top: 150 + pieceTop,
+      width: pieceWidth,
+      height: pieceHeight,
+    }),
+  };
+
+  const prevDoc = (globalThis as any).document;
+  const prevGetComputedStyle = (globalThis as any).getComputedStyle;
+  (globalThis as any).document = {
+    exitPointerLock: () => {},
+    getElementById: (id: string) => (id === "puzzle-captcha-question-img" ? bgEl : null),
+    querySelector: (sel: string) => (sel.includes("puzzle img") ? pieceEl : pieceWrap),
+    createElement: () => ({
+      id: "",
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage(img: any) {
+          (this as any)._img = img;
+        },
+        getImageData() {
+          return { data: (this as any)._img === bgEl ? bgBuf : pieceBuf };
+        },
+      }),
+    }),
+  };
+  (globalThis as any).getComputedStyle = () => ({ transitionDuration: "0.3s" });
+
+  try {
+    let solvedState = false;
+    const makeLoc = (
+      visFn: () => boolean,
+      box: { x: number; y: number; width: number; height: number } | null = null,
+    ) => {
+      const loc: any = {
+        first: () => loc,
+        isVisible: async () => visFn(),
+        waitFor: async () => undefined,
+        boundingBox: async () => box,
+      };
+      return loc;
+    };
+    const sliderLoc = makeLoc(
+      () => !solvedState,
+      { x: 480, y: 345, width: 48, height: 34 },
+    );
+    const trackLoc = makeLoc(
+      () => !solvedState,
+      { x: 480, y: 349, width: 320, height: 26 },
+    );
+    const blockLoc = makeLoc(() => !solvedState);
+    const hiddenLoc = makeLoc(() => false);
+    const mockPage = {
+      isClosed: () => false,
+      url: () => "https://chat.qwen.ai/api/v2/chat/completions/_____tmd_____/punish",
+      evaluate: async (fn: () => any) => await fn(),
+      locator: (selector: string) => {
+        if (selector.includes("btn")) return sliderLoc;
+        if (selector.includes("slider")) return trackLoc;
+        if (selector.includes("result") || selector.includes("success") || selector.includes("fail")) {
+          return hiddenLoc;
+        }
+        return blockLoc;
+      },
+      frameLocator: () => ({ locator: () => hiddenLoc }),
+      mouse: {
+        move: async (x: number) => {
+          dragXs.push(x);
+          // Simulate lagged CSS transition (~15% of pointer travel) that would have
+          // triggered a 2.5x overshoot if adjustTargetX were left active.
+          pieceLeftCss = 480 + (x - 504) * 0.15;
+        },
+        down: async () => {},
+        up: async () => {
+          attempts++;
+          solvedState = true;
+        },
+      },
+    } as unknown as Page;
+
+    const solved = await solveAliyunWafCaptcha(mockPage, {
+      maxAttempts: 1,
+      waitForMs: 0,
+      settleMs: 50,
+    });
+    assert.equal(solved, true);
+    assert.equal(attempts, 1);
+    const maxDragX = Math.max(...dragXs);
+    // Start center is 504; cutoutLeft is ~110 so expected end is <= 617 (no 2.5x overshoot)
+    assert.ok(
+      maxDragX <= 504 + cutoutLeft + 4,
+      `expected drag without transition overshoot, maxDragX=${maxDragX}`,
+    );
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDoc;
+    if (prevGetComputedStyle === undefined) delete (globalThis as any).getComputedStyle;
+    else (globalThis as any).getComputedStyle = prevGetComputedStyle;
+  }
+});

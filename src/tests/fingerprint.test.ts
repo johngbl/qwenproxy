@@ -5,6 +5,7 @@ import {
   getFingerprintProfile,
   updateChromeMajor,
 } from "../services/fingerprint.ts";
+import { getStealthScript } from "../services/playwright.ts";
 
 test("fingerprint profile is deterministic per account", () => {
   clearFingerprintCache();
@@ -33,4 +34,23 @@ test("fingerprint profile varies across accounts without changing invariants", (
   assert.ok(second.viewport.height >= 720);
   assert.ok(second.hardwareConcurrency >= 4);
   assert.ok(second.deviceMemory >= 4);
+});
+
+test("stealth script exempts punish/challenge contexts and seeds canvas/WebGL noise deterministically", () => {
+  clearFingerprintCache();
+  const profile = getFingerprintProfile("punish-exempt-account");
+  const script = getStealthScript(profile);
+
+  // Must parse cleanly as valid JavaScript
+  new Function(script);
+
+  assert.match(script, /function isPunishChallengeContext\(\)/);
+  assert.match(script, /_____tmd_____/);
+  assert.match(script, /#nocaptcha/);
+  assert.match(script, /puzzle-captcha/);
+  assert.match(script, /scratch-captcha/);
+  assert.match(script, /applyWebglReadPixelsNoise\(this, width, height, pixels\)/);
+  assert.match(script, /noisyCanvases\.has\(canvas\)/);
+  assert.doesNotMatch(script, /\bcanvasRng\(\)/);
+  assert.doesNotMatch(script, /\bwebglRng\(\)/);
 });

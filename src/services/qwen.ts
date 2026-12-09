@@ -1325,7 +1325,7 @@ async function requestQwenPersonalizationInBrowser(
     {
       referrer: qwenUrl("/settings/personalization"),
       noMutexRecovery: true,
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
     },
   );
   const { raw, json } = await readJsonTextResponse(response);

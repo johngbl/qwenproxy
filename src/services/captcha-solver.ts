@@ -188,6 +188,7 @@ interface AliyunPuzzleOffset {
   bgWidthCss?: number;
   pieceLeftCss?: number;
   targetPieceLeftCss?: number;
+  pieceHasTransition?: boolean;
   reason?: string;
 }
 
@@ -320,57 +321,47 @@ export async function computeAliyunPuzzleOffset(
       return { ok: false, reason: "missing puzzle images" };
     }
 
-    if (!background.complete || !piece.complete) {
-      const loaded = await new Promise<boolean>((resolve) => {
-        let settled = false;
-        background.addEventListener(
-          "load",
-          () => {
-            if (!settled && background.complete && piece.complete) {
-              settled = true;
-              resolve(true);
-            }
-          },
-          { once: true },
-        );
-        piece.addEventListener(
-          "load",
-          () => {
-            if (!settled && background.complete && piece.complete) {
-              settled = true;
-              resolve(true);
-            }
-          },
-          { once: true },
-        );
+    if (
+      !background.complete ||
+      !piece.complete ||
+      !background.naturalWidth ||
+      !background.naturalHeight ||
+      !piece.naturalWidth ||
+      !piece.naturalHeight
+    ) {
+      let loadFailed = false;
+      if (typeof background.addEventListener === "function") {
         background.addEventListener(
           "error",
           () => {
-            if (!settled) {
-              settled = true;
-              resolve(false);
-            }
+            loadFailed = true;
           },
           { once: true },
         );
+      }
+      if (typeof piece.addEventListener === "function") {
         piece.addEventListener(
           "error",
           () => {
-            if (!settled) {
-              settled = true;
-              resolve(false);
-            }
+            loadFailed = true;
           },
           { once: true },
         );
-        setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            resolve(false);
-          }
-        }, 2_000);
-      });
-      if (!loaded && (!background.complete || !piece.complete)) {
+      }
+      const deadline = Date.now() + 2_500;
+      while (
+        !loadFailed &&
+        (!background.complete ||
+          !piece.complete ||
+          !background.naturalWidth ||
+          !background.naturalHeight ||
+          !piece.naturalWidth ||
+          !piece.naturalHeight) &&
+        Date.now() < deadline
+      ) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      }
+      if (loadFailed || !background.complete || !piece.complete) {
         return { ok: false, reason: "puzzle image load error" };
       }
     }
@@ -625,6 +616,30 @@ export async function computeAliyunPuzzleOffset(
         bgRect && bgWidthCss > 0
           ? bgRect.left + (bestLeft * bgWidthCss) / width
           : undefined;
+      let pieceHasTransition = false;
+      try {
+        if (typeof getComputedStyle === "function") {
+          for (const el of [piece, piece.parentElement]) {
+            if (!el) continue;
+            const style = getComputedStyle(el);
+            const rawDur = String(style?.transitionDuration || "");
+            const parts = rawDur.split(",");
+            for (let i = 0; i < parts.length; i++) {
+              const s = parts[i]!.trim();
+              const ms = s.endsWith("ms")
+                ? parseFloat(s)
+                : s.endsWith("s")
+                  ? parseFloat(s) * 1000
+                  : 0;
+              if (Number.isFinite(ms) && ms > 20) {
+                pieceHasTransition = true;
+                break;
+              }
+            }
+            if (pieceHasTransition) break;
+          }
+        }
+      } catch {}
       return {
         ok: true,
         offsetX: Math.max(0, Math.round(bestLeft - initialLeft)),
@@ -632,6 +647,7 @@ export async function computeAliyunPuzzleOffset(
         bgWidthCss,
         pieceLeftCss,
         targetPieceLeftCss,
+        pieceHasTransition,
       };
     } catch (error) {
       return {
@@ -783,6 +799,7 @@ async function solveAliyunWafCaptchaUnlocked(
               {
                 overshoot: false,
                 adjustTargetX:
+                  !offset.pieceHasTransition &&
                   typeof initialPieceLeftCss === "number" &&
                   typeof targetPieceLeftCss === "number"
                     ? async ({ currentX }) => {
@@ -837,7 +854,7 @@ async function solveAliyunWafCaptchaUnlocked(
       if (typeof page.locator === "function") {
         const puzzleResult = page.locator(PUZZLE_RESULT_SELECTOR).first();
         if (await isVisible(puzzleResult)) {
-          await waitForHidden(puzzleResult, Math.max(retryDelayMs, 2_500));
+          await waitForHidden(puzzleResult, Math.max(retryDelayMs, 4_000));
         }
       }
       if (retryDelayMs > 0) {
