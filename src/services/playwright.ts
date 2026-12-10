@@ -585,6 +585,21 @@ const FIRST_TRIGGER_GRACE_MS = 12_000;
  */
 const HEADER_CAPTURE_TRIGGER_ATTEMPTS = 3;
 /**
+ * After a capture definitively fails, the next caller must not immediately
+ * re-enter another full capture on the same stuck page: the personalization
+ * sync would burn ~70s per request re-trying a page that just proved it cannot
+ * send. A short negative cache turns that loop into a fast failure until the
+ * page has had time to recover (reload, re-auth, challenge cooldown expiry).
+ */
+const HEADER_CAPTURE_FAILURE_BACKOFF_MS = 30_000;
+const lastHeaderCaptureFailureAt = new Map<string, number>();
+/**
+ * While a send is in its grace window, poll for a challenge that appeared
+ * after the click (the SPA fetches /api/v2/chats/new first; a punish there or
+ * a modal/captcha overlay leaves the send inert and silent).
+ */
+const HEADER_CAPTURE_CHALLENGE_WATCH_MS = 2_500;
+/**
  * A healthy Qwen chat page renders its input within a couple of seconds. When
  * it never does, the page is blocked (WAF interstitial, punish document, or a
  * cold SPA that failed to hydrate) and page.focus would wait out the 60s page
@@ -594,6 +609,36 @@ const HEADER_CAPTURE_TRIGGER_ATTEMPTS = 3;
 const CHAT_INPUT_APPEAR_TIMEOUT_MS = 15_000;
 /** Per-action bound for focus/fill/type once the input is already visible. */
 const CHAT_INPUT_ACTION_TIMEOUT_MS = 10_000;
+
+/**
+ * Cheap DOM probe used by the header-capture grace watcher: is a Baxia/Aliyun
+ * challenge surface currently visible? Runs in the utility world (DOM is
+ * shared), so it sees the same elements the main-world widget renders.
+ */
+async function hasVisibleChallengeMarkers(page: Page): Promise<boolean> {
+  if (typeof (page as any).evaluate !== "function") return false;
+  try {
+    return await page.evaluate(() => {
+      const selectors = [
+        "#nocaptcha",
+        ".puzzle-captcha-container",
+        ".puzzle-captcha-slider",
+        'iframe[src*="_____tmd_____"]',
+        '[id*="baxia"]',
+      ];
+      return selectors.some((sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const rects = (el as HTMLElement).getClientRects?.();
+        if (!rects || rects.length === 0) return false;
+        const style = window.getComputedStyle(el);
+        return style.display !== "none" && style.visibility !== "hidden";
+      });
+    });
+  } catch {
+    return false;
+  }
+}
 
 /**
  * A challenge blocking the chat page makes the send button inert, so header
@@ -3667,6 +3712,21 @@ export async function captureQwenHeaders(
   touchAccountActivity(accountId);
   const cache = getHeaderCache(accountId);
 
+  // Negative cache: a capture that just failed on this page would fail again
+  // the same way for ~70s. Fail fast instead so callers rotate/fall back to a
+  // stale-but-usable cache rather than stacking identical captures (mutex
+  // timeouts cascaded in production logs on stuck accounts).
+  const lastFailureAt = lastHeaderCaptureFailureAt.get(accountId) ?? 0;
+  if (
+    lastFailureAt > 0 &&
+    Date.now() - lastFailureAt < HEADER_CAPTURE_FAILURE_BACKOFF_MS &&
+    !hasRequiredQwenHeaders(cache.headers)
+  ) {
+    throw new Error(
+      `Header capture for ${accountId} failed ${Math.round((Date.now() - lastFailureAt) / 1000)}s ago; backing off instead of re-entering a stuck capture`,
+    );
+  }
+
   let cleanupRoute = async () => {};
   try {
     return await new Promise<void>((resolve, reject) => {
@@ -3683,8 +3743,26 @@ export async function captureQwenHeaders(
       let wakeTriggerLoop: (() => void) | undefined;
       let deadline = Date.now() + timeoutMs;
       const remainingBudgetMs = () => deadline - Date.now();
+      // Grace-window challenge watcher + /api/v2/chats/new diagnosis (see the
+      // handlers below). The send click only fires a completion after the SPA
+      // creates the chat; a failed/punished chats/new or a post-click modal
+      // leaves the grace window silent, which used to be indistinguishable
+      // from a dead page.
+      let graceWatcher: ReturnType<typeof setInterval> | undefined;
+      let graceWatcherBusy = false;
+      let chatsNewDiagnosis = "";
+      let chatsNewObserverRegistered = false;
 
       cleanupRoute = async () => {
+        if (chatsNewObserverRegistered) {
+          chatsNewObserverRegistered = false;
+          try {
+            const off = (page as any).off ?? (page as any).removeListener;
+            if (typeof off === "function") {
+              off.call(page, "response", onChatsNewResponse);
+            }
+          } catch {}
+        }
         if (!routeRegistered) return;
         routeRegistered = false;
         if (!page.isClosed()) {
@@ -3700,10 +3778,46 @@ export async function captureQwenHeaders(
         wake?.();
       };
 
+      // The SPA calls POST /api/v2/chats/new before every completion. Watching
+      // that response turns a blind grace timeout into an actionable reason
+      // (auth wall, WAF punish HTML, rate limit) and re-triggers immediately
+      // on hard failures instead of waiting out the grace window.
+      const onChatsNewResponse = (response: any) => {
+        try {
+          const url =
+            typeof response?.url === "function"
+              ? response.url()
+              : String(response?.url ?? "");
+          if (!url.includes("/api/v2/chats/new")) return;
+          const status = typeof response?.status === "function" ? response.status() : 0;
+          let contentType = "";
+          try {
+            contentType = response.headers?.()["content-type"] ?? "";
+          } catch {}
+          const isHtml = contentType.includes("text/html");
+          if (status < 400 && !isHtml) return;
+          const diagnosis = `POST /api/v2/chats/new -> ${status}${isHtml ? " (html/punish)" : ""}`;
+          if (diagnosis !== chatsNewDiagnosis) {
+            chatsNewDiagnosis = diagnosis;
+            console.warn(
+              `⚠️  [Playwright] Header capture send blocked for ${accountId}: ${diagnosis}`,
+            );
+          }
+          if (status === 401 || status === 403 || isHtml) {
+            retriggerRequested = true;
+            wakeTrigger();
+          }
+        } catch {}
+      };
+
       const settle = (error?: Error) => {
         if (settled) return;
         settled = true;
         if (timeout) clearTimeout(timeout);
+        if (graceWatcher) {
+          clearInterval(graceWatcher);
+          graceWatcher = undefined;
+        }
         void cleanupRoute();
         // A trigger loop parked between attempts has to be released, otherwise it
         // stays pending forever behind an already-settled capture.
@@ -3725,6 +3839,11 @@ export async function captureQwenHeaders(
         }
         if (!headersCaptured) {
           unmarkAccountHeadersReady(accountId);
+          if (error) {
+            lastHeaderCaptureFailureAt.set(accountId, Date.now());
+          }
+        } else {
+          lastHeaderCaptureFailureAt.delete(accountId);
         }
         if (error) reject(error);
         else resolve();
@@ -3741,8 +3860,12 @@ export async function captureQwenHeaders(
      * re-trigger) is only how the capture ran out of road. The wording is also
      * what the retry policy maps to an account-init cooldown.
      */
-    const captureFailure = (fallback: Error) =>
-      sawIncompleteHeaders ? incompleteHeadersError() : fallback;
+    const captureFailure = (fallback: Error) => {
+      const base = sawIncompleteHeaders ? incompleteHeadersError() : fallback;
+      return chatsNewDiagnosis
+        ? new Error(`${base.message} (${chatsNewDiagnosis} blocked the send)`)
+        : base;
+    };
 
     const armOverallDeadline = () => {
       if (settled) return;
@@ -3762,11 +3885,38 @@ export async function captureQwenHeaders(
     // or the UI is blocked and never will. Waiting out the whole header budget
     // past this point only stalls the caller and, during account init, buys a
     // five-minute cooldown for nothing.
+    // A challenge/modal that appears AFTER the click (during the grace wait)
+    // leaves the send inert: the completion never fires and the grace expiry
+    // alone cannot tell a punish from a dead page. Poll cheaply, clear when
+    // present (extending the deadline like triggerSend does), then re-trigger
+    // the send against the cleared page.
+    const watchForChallengeDuringGrace = async () => {
+      if (settled || headersCaptured || graceWatcherBusy) return;
+      graceWatcherBusy = true;
+      try {
+        if (!(await hasVisibleChallengeMarkers(page))) return;
+        const startedAt = Date.now();
+        await clearVisibleChallenge(page);
+        if (settled || headersCaptured) return;
+        deadline += Math.max(0, Date.now() - startedAt);
+        retriggerRequested = true;
+        wakeTrigger();
+      } catch {
+        // The grace timeout remains the backstop.
+      } finally {
+        graceWatcherBusy = false;
+      }
+    };
+
     const armTriggerGrace = (attempt: number) => {
       // A capture that already landed is only waiting out its settle delay, so
       // the send that produced it must not arm a deadline against it.
       if (settled || headersCaptured) return;
       if (timeout) clearTimeout(timeout);
+      if (graceWatcher) {
+        clearInterval(graceWatcher);
+        graceWatcher = undefined;
+      }
       // The FIRST send types into a page whose bx SDK may not have computed its
       // tokens yet — a cold page almost never produces a request from the first
       // send, so waiting out the full 15s grace is pure stall. Fail it fast and
@@ -3775,6 +3925,10 @@ export async function captureQwenHeaders(
       const firstSendGraceMs = Math.min(FIRST_TRIGGER_GRACE_MS, triggerGraceMs);
       timeout = setTimeout(
         () => {
+          if (graceWatcher) {
+            clearInterval(graceWatcher);
+            graceWatcher = undefined;
+          }
           graceTimeoutCount++;
           console.warn(
             `⏱️  [Playwright] Header capture produced no completion request for ${accountId} (attempt ${graceTimeoutCount})`,
@@ -3794,6 +3948,10 @@ export async function captureQwenHeaders(
           ),
         ),
       );
+      graceWatcher = setInterval(() => {
+        void watchForChallengeDuringGrace();
+      }, HEADER_CAPTURE_CHALLENGE_WATCH_MS);
+      graceWatcher.unref?.();
     };
 
     routeHandler = async (route: any, request: any) => {
@@ -3943,6 +4101,10 @@ export async function captureQwenHeaders(
       if (timeout) {
         clearTimeout(timeout);
         timeout = undefined;
+      }
+      if (graceWatcher) {
+        clearInterval(graceWatcher);
+        graceWatcher = undefined;
       }
       const challengeStartedAt = Date.now();
       await clearVisibleChallenge(page);
@@ -4162,9 +4324,16 @@ export async function captureQwenHeaders(
               );
             }, btn);
             if (!isDisabled) {
-              await btn.click({ delay: 50 }).catch(() => {});
-              clicked = true;
-              break;
+              try {
+                await btn.click({ delay: 50, timeout: inputActionTimeoutMs });
+                clicked = true;
+                break;
+              } catch {
+                // Click intercepted/detached: try the next selector, then the
+                // Enter fallback below. Never mark clicked on failure — the
+                // old .catch(()=>{}) did, silently skipping the fallback and
+                // leaving the grace window to expire with nothing sent.
+              }
             }
           }
         } catch {
@@ -4241,9 +4410,11 @@ export async function captureQwenHeaders(
       // Distinguish between "requests fired but lacked bx headers" and "no
       // request fired at all" so the caller gets an actionable diagnosis.
       settle(
-        sawIncompleteHeaders
-          ? incompleteHeadersError()
-          : new Error(`Header capture timed out for ${accountId}`),
+        captureFailure(
+          sawIncompleteHeaders
+            ? incompleteHeadersError()
+            : new Error(`Header capture timed out for ${accountId}`),
+        ),
       );
     };
 
@@ -4253,6 +4424,12 @@ export async function captureQwenHeaders(
       .route("**/api/v2/chat/completions*", routeHandler)
       .then(async () => {
         routeRegistered = true;
+        if (typeof (page as any).on === "function") {
+          try {
+            page.on("response", onChatsNewResponse);
+            chatsNewObserverRegistered = true;
+          } catch {}
+        }
         if (settled) {
           cleanupRoute();
           return;

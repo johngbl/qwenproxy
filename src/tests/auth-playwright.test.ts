@@ -780,3 +780,162 @@ test("captureQwenHeaders does not force UI re-login when silent token refresh su
     deleteAuthSession(accountId);
   }
 });
+
+test("captureQwenHeaders diagnoses a failing /api/v2/chats/new instead of timing out blind", async () => {
+  const { captureQwenHeaders } = await import("../services/playwright.ts");
+
+  const invisible = {
+    first: () => invisible,
+    isVisible: async () => false,
+    waitFor: async () => undefined,
+    boundingBox: async () => null,
+  };
+  const responseHandlers: Array<(r: any) => void> = [];
+  const emitChatsNew403 = () => {
+    for (const h of responseHandlers) {
+      h({
+        url: () => "https://chat.qwen.ai/api/v2/chats/new",
+        status: () => 403,
+        headers: () => ({ "content-type": "application/json" }),
+      });
+    }
+  };
+  const page = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async () => {},
+    unroute: async () => {},
+    on: (_event: string, handler: (r: any) => void) => {
+      responseHandlers.push(handler);
+    },
+    off: (_event: string, handler: (r: any) => void) => {
+      const idx = responseHandlers.indexOf(handler);
+      if (idx >= 0) responseHandlers.splice(idx, 1);
+    },
+    // The SPA creates the chat before completing; that call is what fails here.
+    goto: async () => {
+      emitChatsNew403();
+    },
+    locator: () => invisible,
+    frameLocator: () => ({ locator: () => invisible }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    $: async () => null,
+    keyboard: { press: async () => {} },
+  };
+
+  await assert.rejects(
+    () => captureQwenHeaders("test-header-chatsnew-403", page as any, 30_000, 50),
+    (error: Error) => {
+      assert.match(error.message, /timed out/);
+      assert.match(error.message, /\/api\/v2\/chats\/new -> 403/);
+      return true;
+    },
+  );
+  assert.equal(
+    responseHandlers.length,
+    0,
+    "the chats/new response observer must be removed when the capture settles",
+  );
+});
+
+test("captureQwenHeaders falls back to Enter when every send-button click fails", async () => {
+  const { captureQwenHeaders } = await import("../services/playwright.ts");
+
+  let enters = 0;
+  const throwingBtn = {
+    isVisible: async () => true,
+    click: async () => {
+      throw new Error("element intercepts pointer events");
+    },
+  };
+  const inputLoc = {
+    first: () => inputLoc,
+    isVisible: async () => true,
+    waitFor: async () => undefined,
+    focus: async () => {},
+    fill: async () => {},
+    boundingBox: async () => null,
+  };
+  const page = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async () => {},
+    unroute: async () => {},
+    goto: async () => {},
+    locator: (sel: string) => (sel.includes("textarea") ? inputLoc : inputLoc),
+    frameLocator: () => ({ locator: () => inputLoc }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    // evaluate dispatch: string arg = in-page script (skip), element arg = the
+    // disabled check on the send button.
+    evaluate: async (fn: any, arg: any) => {
+      if (typeof arg === "string") return undefined;
+      return fn({
+        disabled: false,
+        classList: { contains: () => false },
+        getAttribute: () => null,
+      });
+    },
+    $: async () => throwingBtn,
+    keyboard: {
+      press: async (key: string) => {
+        if (key === "Enter") enters++;
+      },
+    },
+  };
+
+  // Attempt 1 exercises the click loop (all clicks throw -> Enter fallback);
+  // a later attempt may settle via the session probe instead of the grace
+  // timeout, so accept either terminal error — the Enter press is the point.
+  await assert.rejects(
+    () => captureQwenHeaders("test-header-click-fallback", page as any, 30_000, 50),
+    /timed out|session expired/,
+  );
+  assert.ok(
+    enters >= 1,
+    "a failed click must fall back to Enter instead of being marked sent",
+  );
+});
+
+test("captureQwenHeaders backs off fast after a recent failure instead of re-entering capture", async () => {
+  const { captureQwenHeaders } = await import("../services/playwright.ts");
+
+  const invisible = {
+    first: () => invisible,
+    isVisible: async () => false,
+    waitFor: async () => undefined,
+    boundingBox: async () => null,
+  };
+  const silentPage = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async () => {},
+    unroute: async () => {},
+    goto: async () => {},
+    locator: () => invisible,
+    frameLocator: () => ({ locator: () => invisible }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    $: async () => null,
+    keyboard: { press: async () => {} },
+  };
+
+  await assert.rejects(
+    () => captureQwenHeaders("test-header-backoff", silentPage as any, 30_000, 50),
+    /timed out/,
+  );
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => captureQwenHeaders("test-header-backoff", silentPage as any, 30_000, 50),
+    /backing off/,
+  );
+  assert.ok(
+    Date.now() - startedAt < 2_000,
+    "the second capture within the backoff window must fail fast, not re-spend the budget",
+  );
+});
