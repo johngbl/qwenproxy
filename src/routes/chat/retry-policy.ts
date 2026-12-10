@@ -281,9 +281,9 @@ export function isAntiBotError(err: unknown): boolean {
   const code = errCode(err);
   const codeLower = code.toLowerCase();
   const message = errMessage(err).toLowerCase();
-  if (err instanceof RetryableQwenStreamError) {
-    return codeLower === "waf_challenge" || message.includes("anti-bot");
-  }
+  // No RetryableQwenStreamError special case: its inherited code is
+  // rate_limit_exceeded, so short-circuiting on it would miss typed
+  // CAPTCHA-text errors that the generic checks below catch.
   return (
     code === "FAIL_SYS_USER_VALIDATE" ||
     code === "RGV587_ERROR" ||
@@ -291,7 +291,7 @@ export function isAntiBotError(err: unknown): boolean {
     message.includes("fail_sys_user_validate") ||
     message.includes("rgv587_error") ||
     message.includes("_____tmd_____") ||
-    message.includes("tmd anti-bot") ||
+    message.includes("anti-bot") ||
     message.includes("captcha") ||
     message.includes("security verification") ||
     message.includes("verify you are human") ||
@@ -518,6 +518,20 @@ export function classifyRetryAction(
     return makeRetryAction("terminal_local", { retryable: false });
   }
 
+  // A WAF/CAPTCHA challenge is an explicit upstream access denial, not a
+  // transient transport failure. Do not retry the same request or hop
+  // accounts: repeated automated attempts amplify the block. Surface the
+  // failure (terminal 403) so the caller can wait or use an officially
+  // supported access path. Keep this before PersonalizationSyncError.
+  if (isAntiBotError(err)) {
+    return makeRetryAction("anti_bot", {
+      retryable: false,
+      switchAccount: false,
+      forceNewChat: false,
+      retryAfterMs: 0,
+    });
+  }
+
   // Agent instructions ride ONLY the account-level personalization. An
   // unconfirmed sync means this account cannot serve the request as-is —
   // rotate to another account (each attempt re-syncs on its own account).
@@ -629,13 +643,6 @@ export function classifyRetryAction(
     // same doomed request and cooldown-marking accounts for ~5 hours.
     if (isModelNotFoundError(err)) {
       return makeRetryAction("model_not_found", { retryable: false });
-    }
-
-    if (isAntiBotError(err)) {
-      // WAF/captcha is only identified here. Retry the same request on the
-      // same account immediately; recovery, cooldown and account rotation are
-      // intentionally left out so the failure path stays observable.
-      return makeRetryAction("anti_bot");
     }
 
     if (isQuotaLikeError(err)) {

@@ -68,6 +68,13 @@ export class ForbiddenError extends QwenProxyError {
   readonly code = "insufficient_quota";
 }
 
+/** An explicit access denial returned by the upstream service (for example, a WAF challenge). */
+export class UpstreamAccessDeniedError extends QwenProxyError {
+  readonly statusCode = 403;
+  readonly type = "permission_error";
+  readonly code = "upstream_access_denied";
+}
+
 export class NotFoundError extends QwenProxyError {
   readonly statusCode = 404;
   readonly type = "not_found_error";

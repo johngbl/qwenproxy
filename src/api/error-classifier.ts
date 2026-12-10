@@ -9,6 +9,7 @@ import {
   UpstreamTimeout,
   ServiceUnavailable,
   ClientAbortedError,
+  UpstreamAccessDeniedError,
 } from "../core/errors.js";
 import {
   QwenNetworkError,
@@ -18,12 +19,25 @@ import {
   QwenSessionExpiredError,
   getQwenErrorCode,
 } from "../services/qwen.js";
+import { WafChallengeError } from "../services/qwen-errors.js";
 
 /**
  * Classifies unknown errors into standard QwenProxyError hierarchy.
  * Preserves specific error metadata when possible.
  */
 export function classifyError(err: unknown): QwenProxyError {
+  // A confirmed WAF challenge is a terminal access denial, not a transient
+  // 502: classifying it as retryable makes compatible clients hammer the
+  // upstream in a retry loop. WafChallengeError must be checked before the
+  // RetryableQwenStreamError branch below (it extends that class).
+  const upstreamCode = getQwenErrorCode(err)?.toLowerCase() || "";
+  if (err instanceof WafChallengeError || upstreamCode === "waf_challenge") {
+    const message = err instanceof Error
+      ? err.message
+      : "Qwen returned an upstream access challenge.";
+    return new UpstreamAccessDeniedError(message);
+  }
+
   // These errors are retryable upstream failures, not rate-limit responses.
   // RetryableQwenStreamError inherits UpstreamRateLimit for legacy behavior,
   // so classify the concrete network/upstream types before that base class.

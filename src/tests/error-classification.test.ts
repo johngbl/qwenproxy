@@ -10,8 +10,18 @@ import {
   UpstreamRateLimit,
   InternalError,
   ServiceUnavailable,
+  UpstreamAccessDeniedError,
 } from "../core/errors.ts";
-import { computeDynamicIdleTimeout } from "../services/qwen.ts";
+import { sendOpenAIError } from "../api/error-helpers.ts";
+import {
+  WafChallengeError,
+  QwenUpstreamError,
+  RetryableQwenStreamError,
+} from "../services/qwen-errors.ts";
+import {
+  computeDynamicIdleTimeout,
+  isBrowserUnauthorizedPayload,
+} from "../services/qwen.ts";
 import { config } from "../core/config.ts";
 
 /**
@@ -156,5 +166,114 @@ test("D: chat-lock timeout default covers long generations (>= 2 min)", () => {
   assert.ok(
     config.concurrency.chatLockTimeoutMs <= 300_000,
     "chat-lock timeout must stay bounded",
+  );
+});
+
+// --- E: a confirmed upstream WAF challenge is an access denial, not a
+// transient 502 gateway failure. This prevents compatible clients from
+// treating a terminal upstream challenge as an ordinary retryable outage.
+test("E: WAF challenge classifies as terminal 403 upstream access denial", () => {
+  const classified = classifyError(
+    new WafChallengeError("Qwen returned an anti-bot challenge."),
+  );
+  assert.ok(
+    classified instanceof UpstreamAccessDeniedError,
+    `expected UpstreamAccessDeniedError, got ${classified.constructor.name} (${classified.statusCode})`,
+  );
+  assert.strictEqual(classified.statusCode, 403);
+  assert.strictEqual(classified.code, "upstream_access_denied");
+  assert.ok(
+    !(classified instanceof UpstreamRateLimit),
+    "WAF denial must not be exposed as a retryable rate limit",
+  );
+});
+
+test("E: WAF upstreamCode maps completion and retryable error shapes to terminal 403", () => {
+  const completionChallenge = new QwenUpstreamError(
+    "Qwen returned an anti-bot challenge instead of an SSE response.",
+    "waf_challenge",
+    502,
+  );
+  const retryableChallenge = new RetryableQwenStreamError(
+    "Qwen CAPTCHA challenge",
+    0,
+  );
+  retryableChallenge.upstreamCode = "waf_challenge";
+
+  for (const error of [completionChallenge, retryableChallenge]) {
+    const classified = classifyError(error);
+    assert.ok(
+      classified instanceof UpstreamAccessDeniedError,
+      `expected terminal access denial, got ${classified.constructor.name} (${classified.statusCode})`,
+    );
+    assert.strictEqual(classified.statusCode, 403);
+    assert.strictEqual(classified.code, "upstream_access_denied");
+    assert.ok(!(classified instanceof UpstreamRateLimit));
+  }
+});
+
+// Regression: error helpers must not let a generic upstreamStatus=502 override
+// the more specific, terminal WAF classification.
+test("E: sendOpenAIError preserves 403 for WAF errors carrying upstreamStatus=502", async () => {
+  const completionChallenge = new QwenUpstreamError(
+    "Qwen returned an anti-bot challenge instead of an SSE response.",
+    "waf_challenge",
+    502,
+  );
+  const fakeContext = {
+    json: (body: unknown, status: number) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+  } as any;
+
+  const response = sendOpenAIError(fakeContext, completionChallenge);
+  assert.strictEqual(response.status, 403);
+  const payload = await response.json();
+  assert.strictEqual(payload.error.code, "upstream_access_denied");
+  assert.strictEqual(payload.error.type, "permission_error");
+});
+
+// Generic upstream hints retain their existing precedence when no terminal
+// access-denial classification applies.
+test("E: sendOpenAIError still honors upstreamStatus=429 for non-WAF errors", async () => {
+  const cooldownError: any = new Error("All accounts on cooldown");
+  cooldownError.upstreamStatus = 429;
+  const fakeContext = {
+    json: (body: unknown, status: number) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+  } as any;
+
+  const response = sendOpenAIError(fakeContext, cooldownError);
+  assert.strictEqual(response.status, 429);
+  const payload = await response.json();
+  assert.strictEqual(payload.error.code, "rate_limit_exceeded");
+});
+
+// A structured WAF 401 must not be mistaken for an expired session: treating
+// it as unauthorized would refresh the token and replay the request against
+// an explicit upstream access decision.
+test("E: structured WAF 401 is not treated as expired authentication", () => {
+  const waf = JSON.stringify({ success: false, data: { code: "waf_challenge" } });
+  const unauthorized = JSON.stringify({ success: false, data: { code: "Unauthorized" } });
+
+  assert.strictEqual(
+    isBrowserUnauthorizedPayload(401, "application/json", waf),
+    false,
+    "a WAF denial must not trigger token refresh or request replay",
+  );
+  assert.strictEqual(
+    isBrowserUnauthorizedPayload(401, "application/json", unauthorized),
+    true,
+    "a genuine unauthorized response must still trigger token refresh",
+  );
+  assert.strictEqual(
+    isBrowserUnauthorizedPayload(401, "text/html", "<html>login</html>"),
+    true,
+    "an unstructured 401 must retain the existing auth-refresh behavior",
   );
 });

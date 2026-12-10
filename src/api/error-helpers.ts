@@ -12,6 +12,7 @@ import {
   InternalError,
   ClientAbortedError,
   ServiceUnavailable,
+  UpstreamAccessDeniedError,
 } from "../core/errors.js";
 import { classifyError } from "./error-classifier.js";
 
@@ -53,8 +54,8 @@ function errorForStatus(
 
 /**
  * Sends a standardized OpenAI-compatible error response.
- * Handles QwenProxyError directly, checks upstreamStatus hints on plain errors,
- * and falls back to the error classifier.
+ * Confirmed terminal classifications take precedence over generic status hints,
+ * including when the original upstream error is itself a QwenProxyError.
  */
 export function sendOpenAIError(
   c: Context,
@@ -63,7 +64,12 @@ export function sendOpenAIError(
 ): Response {
   let qwenProxyErr: QwenProxyError;
 
-  if (err instanceof QwenProxyError) {
+  // Classify first: QwenUpstreamError is also a QwenProxyError (502), but a
+  // typed WAF code on it is more specific and must remain a terminal 403.
+  const classified = classifyError(err);
+  if (classified instanceof UpstreamAccessDeniedError) {
+    qwenProxyErr = classified;
+  } else if (err instanceof QwenProxyError) {
     qwenProxyErr = err;
   } else {
     const hint = (err as Record<string, unknown>)?.upstreamStatus;
@@ -78,7 +84,7 @@ export function sendOpenAIError(
         err instanceof Error ? err.message : String(err),
       );
     } else {
-      qwenProxyErr = classifyError(err);
+      qwenProxyErr = classified;
     }
   }
 

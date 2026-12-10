@@ -18,6 +18,7 @@ import {
   QwenNetworkError,
   QwenUpstreamError,
   RetryableQwenStreamError,
+  WafChallengeError,
 } from "../services/qwen.ts";
 import { classifyError } from "../api/error-classifier.ts";
 import {
@@ -231,17 +232,38 @@ test("classifyRetryAction: real quota exhaustion prefers account switch", () => 
   assert.equal(action.reason, "quota_or_rate_limit");
 });
 
-test("classifyRetryAction: WAF challenges retry the same account immediately", () => {
+test("classifyRetryAction: plain WAF challenge fails closed without retry or account rotation", () => {
   const err = Object.assign(
     new Error("Qwen returned an anti-bot challenge instead of an SSE response."),
     { upstreamCode: "waf_challenge" },
   );
   const action = classifyRetryAction(err);
-  assert.equal(action.retryable, true);
+  assert.equal(action.retryable, false);
   assert.equal(action.switchAccount, false);
+  assert.equal(action.forceNewChat, false);
+  assert.equal(action.retryWithFullPrompt, false);
   assert.equal(action.retryAfterMs, 0);
   assert.equal(action.accountCooldownMs, undefined);
   assert.equal(action.accountCooldownReason, undefined);
+  assert.equal(action.reason, "anti_bot");
+});
+
+test("classifyRetryAction: WafChallengeError fails closed without retry or rotation", () => {
+  const action = classifyRetryAction(new WafChallengeError());
+  assert.equal(action.retryable, false);
+  assert.equal(action.switchAccount, false);
+  assert.equal(action.forceNewChat, false);
+  assert.equal(action.retryAfterMs, 0);
+  assert.equal(action.reason, "anti_bot");
+});
+
+test("classifyRetryAction: typed CAPTCHA text without an upstream code also fails closed", () => {
+  const err = new RetryableQwenStreamError("CAPTCHA verification required", 0);
+  const action = classifyRetryAction(err);
+  assert.equal(action.retryable, false);
+  assert.equal(action.switchAccount, false);
+  assert.equal(action.forceNewChat, false);
+  assert.equal(action.retryWithFullPrompt, false);
   assert.equal(action.reason, "anti_bot");
 });
 

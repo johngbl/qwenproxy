@@ -54,6 +54,15 @@ export class PersonalizationSyncError extends QwenProxyError {
   }
 }
 
+/** A confirmed WAF challenge while synchronizing account personalization. */
+export class WafChallengeError extends RetryableQwenStreamError {
+  constructor(message = "Qwen anti-bot challenge blocked personalization sync.") {
+    super(message, 0);
+    this.name = "WafChallengeError";
+    this.upstreamCode = "waf_challenge";
+  }
+}
+
 export class QwenUpstreamError extends UpstreamError {
   readonly upstreamCode: string;
   readonly upstreamStatus: number;

@@ -39,6 +39,7 @@ export {
   isRetryableFetchErrorMessage,
   RetryableQwenStreamError,
   PersonalizationSyncError,
+  WafChallengeError,
   QwenUpstreamError,
   QwenSessionExpiredError,
   QwenUpstreamUnavailableError,
@@ -71,6 +72,7 @@ export {
 import {
   isRetryableFetchErrorMessage,
   RetryableQwenStreamError,
+  WafChallengeError,
   QwenUpstreamError,
   QwenSessionExpiredError,
   QwenUpstreamUnavailableError,
@@ -1237,16 +1239,19 @@ interface BrowserTextResponse {
 }
 
 export function isBrowserUnauthorizedPayload(status: number, contentType: string, raw: string): boolean {
-  if (status === 401) return true;
-  if (!raw) return false;
+  if (!raw) return status === 401;
   const ct = (contentType || "").toLowerCase();
-  if (ct && !ct.includes("json") && !raw.trimStart().startsWith("{")) {
-    return false;
-  }
+  const looksJson = ct.includes("json") || raw.trimStart().startsWith("{");
+  if (!looksJson) return status === 401;
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || parsed.success !== false) return false;
+    if (!parsed || parsed.success !== false) return status === 401;
     const code = String(parsed.data?.code || parsed.code || "").toLowerCase();
+    // A structured WAF denial is NOT an expired session: refreshing the
+    // token and replaying would churn auth state against an explicit
+    // upstream access decision. Unstructured 401s keep the refresh path.
+    if (code === "waf_challenge") return false;
+    if (status === 401) return true;
     const details = String(
       parsed.data?.details || parsed.details || parsed.message || "",
     ).toLowerCase();
@@ -1260,8 +1265,16 @@ export function isBrowserUnauthorizedPayload(status: number, contentType: string
       details.includes("401")
     );
   } catch {
-    return false;
+    return status === 401;
   }
+}
+
+/** Structured upstream WAF denial marker on a JSON payload ({code:"waf_challenge"}). */
+export function isStructuredWafChallengePayload(json: unknown): boolean {
+  if (!json || typeof json !== "object") return false;
+  const record = json as Record<string, any>;
+  const code = String(record.data?.code || record.code || "").toLowerCase();
+  return code === "waf_challenge";
 }
 
 export async function requestQwenTextInBrowser(
@@ -2113,6 +2126,11 @@ async function syncQwenRequestPersonalizationInternal(
           "/api/v2/users/user/settings",
           requestHeaders,
         );
+      if (isStructuredWafChallengePayload(existingJson)) {
+        throw new WafChallengeError(
+          "Qwen returned a structured WAF challenge during personalization settings GET.",
+        );
+      }
       currentSettings = existingJson?.data ?? null;
       payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       const existingInstruction = existingJson?.data?.personalization?.instruction;
@@ -2154,6 +2172,7 @@ async function syncQwenRequestPersonalizationInternal(
         return true;
       }
     } catch (err) {
+      if (err instanceof WafChallengeError) throw err;
       logger.debug("[Qwen] personalization pre-check failed; updating anyway", {
         accountId: cacheKey,
         error: err instanceof Error ? err.message : String(err),
@@ -2174,9 +2193,15 @@ async function syncQwenRequestPersonalizationInternal(
             "/api/v2/users/user/settings",
             headers,
           );
+        if (isStructuredWafChallengePayload(settingsJson)) {
+          throw new WafChallengeError(
+            "Qwen returned a structured WAF challenge during personalization settings GET.",
+          );
+        }
         currentSettings = settingsJson?.data ?? null;
         payload = buildQwenSettingsUpdatePayload(currentSettings, instruction);
       } catch (err) {
+        if (err instanceof WafChallengeError) throw err;
         logger.debug(
           "[Qwen] settings GET before update failed; using safe partial payload",
           {
@@ -2205,6 +2230,14 @@ async function syncQwenRequestPersonalizationInternal(
   // body POSTed without it with RequestValidationError ("Field '': Input
   // should be a valid dictionary..." — the body is not parsed as a JSON object).
   ({ raw, json } = await attemptPost(requestHeaders));
+
+  // Structured WAF denial is terminal: do not follow it with a session
+  // refresh, a second POST, or account rotation.
+  if (isStructuredWafChallengePayload(json)) {
+    throw new WafChallengeError(
+      "Qwen returned a structured WAF challenge during personalization update.",
+    );
+  }
 
   const isValidSettingsPayload =
     Boolean(json) &&
@@ -2295,6 +2328,11 @@ async function syncQwenRequestPersonalizationInternal(
         "/api/v2/users/user/settings",
         requestHeaders,
       );
+    if (isStructuredWafChallengePayload(verifyJson)) {
+      throw new WafChallengeError(
+        "Qwen returned a structured WAF challenge during personalization verification.",
+      );
+    }
     verifyData = verifyJson?.data?.personalization;
     stored = textSize(verifyData?.instruction);
   }
