@@ -880,6 +880,34 @@ test("StreamingToolParser: heals truncated tool call when prior tool calls were 
   assert.strictEqual(parser.getEmittedToolCallCount(), 2, "both tool calls must be finalized");
 });
 
+test("StreamingToolParser: heals truncation in the middle of a \\u escape without breaking client JSON", () => {
+  const tools = [
+    { name: "tool1", description: "first tool", parameters: { type: "object", properties: { path: { type: "string" } } } } as any,
+    {
+      name: "write",
+      description: "write a file",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" } },
+      },
+    } as any,
+  ];
+  const parser = new StreamingToolParser(tools, { incrementalToolCalls: true });
+
+  const r1 = parser.feed('<qpx_call>\n{"name": "tool1", "arguments": {"path": "a.txt"}}\n</qpx_call>\n');
+  // Stream cut mid-\u escape inside the write content string.
+  const r2 = parser.feed('<qpx_call>\n{"name": "write", "arguments": {"path": "x.txt", "content": "hello\\u12');
+  const flushed = parser.flush();
+
+  const deltas = [...r1.toolCallDeltas, ...r2.toolCallDeltas, ...flushed.toolCallDeltas].filter((d) => d.index === 1);
+  const accumulatedArgs = deltas.map((d) => d.function.arguments || "").join("");
+  let parsedClientArgs: any;
+  assert.doesNotThrow(() => {
+    parsedClientArgs = JSON.parse(accumulatedArgs);
+  }, "client must not encounter Bad Unicode escape from a mid-escape truncation");
+  assert.ok(parsedClientArgs.content.startsWith("hello"));
+});
+
 test("StreamingToolParser: write_file truncation injects explicit code comment warning", () => {
   const WRITE_TOOLS = [
     {

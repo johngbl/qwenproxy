@@ -136,6 +136,21 @@ export function computeMissingJsonClosingTokens(
     sanitizeAndBalance(rawJson);
   let closing = "";
   if (recoveredUnclosedString) {
+    // Truncation mid-\u-escape (e.g. raw stream ends "...\u12"): appending
+    // the closing quote directly leaves an invalid \u escape for the client
+    // parser. Complete the escape with NUL hex digits first so the healed
+    // stream stays parseable; the content is already flagged truncated.
+    const partialUnicode = rawJson.match(/\\u([0-9a-fA-F]{0,3})$/);
+    if (partialUnicode && (partialUnicode[1]?.length ?? 0) < 4) {
+      const bsIndex = rawJson.length - partialUnicode[0].length;
+      let precedingBackslashes = 0;
+      for (let i = bsIndex - 1; i >= 0 && rawJson[i] === "\\"; i--) {
+        precedingBackslashes++;
+      }
+      if (precedingBackslashes % 2 === 0) {
+        closing += "0".repeat(4 - (partialUnicode[1]?.length ?? 0));
+      }
+    }
     if (appendInsideUnclosedString) {
       const escapedNotice = JSON.stringify(appendInsideUnclosedString).slice(1, -1);
       closing += escapedNotice;
