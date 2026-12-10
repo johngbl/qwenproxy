@@ -419,15 +419,34 @@ test("StreamingToolParser: preserves literal <tool_call> example in fenced code 
   assert.strictEqual(result.toolCalls.length, 0);
 });
 
-test("StreamingToolParser: preserves literal tool_call block when tool name is undeclared", () => {
+test("StreamingToolParser: drops literal tool_call block when tool name is undeclared (never leaks markup)", () => {
   const parser = new StreamingToolParser(TOOLS);
 
   const literal =
     '<tool_call>{"name":"nome_da_ferramenta","arguments":{"parametro":"valor"}}</tool_call>';
 
   const result = parser.feed(literal);
-  assert.strictEqual(result.text, literal);
+  assert.strictEqual(result.text, "");
   assert.strictEqual(result.toolCalls.length, 0);
+  assert.ok(!result.text.includes("<tool_call"), "raw markup must never leak to client text");
+  assert.ok(!result.text.includes("nome_da_ferramenta"), "undeclared payload must not leak as text");
+});
+
+test("StreamingToolParser: fuzzy-matches write_file emission to declared write (suffix fallback)", () => {
+  const parser = new StreamingToolParser([
+    {
+      name: "write",
+      description: "write file",
+      parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+    } as any,
+  ]);
+
+  const result = parser.feed(
+    '<qpx_call>{"name":"write_file","arguments":{"path":"a.txt","content":"hello"}}</qpx_call>',
+  );
+  assert.strictEqual(result.text, "");
+  assert.strictEqual(result.toolCalls.length, 1);
+  assert.strictEqual(result.toolCalls[0].name, "write");
 });
 
 test("StreamingToolParser: passes through recovered tool call with undeclared name", () => {

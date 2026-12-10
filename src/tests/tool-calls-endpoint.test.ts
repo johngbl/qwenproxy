@@ -374,7 +374,7 @@ test("non-stream: valid tool_call becomes structured tool_calls", async () => {
   }
 });
 
-test("non-stream: undeclared tool name in literal example is preserved as text without surfacing a warning", async () => {
+test("non-stream: undeclared tool name literal block is dropped without leaking markup or warnings", async () => {
   const literal =
     '<tool_call>{"name":"nome_da_ferramenta","arguments":{"parametro":"valor"}}</tool_call>';
   const restore = setupFetchMock(() =>
@@ -404,12 +404,16 @@ test("non-stream: undeclared tool name in literal example is preserved as text w
     const message = body.choices[0].message;
     assert.strictEqual(message.tool_calls, undefined);
     assert.strictEqual(body.choices[0].finish_reason, "stop");
-    // The undeclared call is preserved as literal text. The bridge must NOT
-    // inject its own warning into the user-visible reply — any correction is
-    // sent to Qwen through the auto-retry upstream prompt instead.
+    // The undeclared call must NEVER leak as literal markup into client
+    // content — the bridge must NOT inject its own warning either; any
+    // correction is sent to Qwen through the auto-retry upstream prompt.
     assert.ok(
-      message.content.includes(literal),
-      "literal tool call should be preserved in content",
+      !message.content.includes("nome_da_ferramenta"),
+      "undeclared literal tool call must not leak into content",
+    );
+    assert.ok(
+      !message.content.includes("<tool_call"),
+      "raw tool-call markup must not leak into content",
     );
     assert.ok(
       !message.content.includes("[WARNING"),

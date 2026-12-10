@@ -1430,6 +1430,34 @@ export class StreamingToolParser {
       return candidate;
     }
 
+    // Suffix/prefix fallback: models frequently emit write_file for a
+    // declared write (or namespaced functions.write). Accept only a UNIQUE
+    // declared name whose normalized form is a suffix/prefix of the emitted
+    // one (shorter side >= 4 chars to avoid read/write-style collisions).
+    if (normalized.length >= 4) {
+      const matches: string[] = [];
+      for (const declared of this.declaredToolNameSet) {
+        const dn = normalizeToolNameForMatch(declared);
+        if (dn.length < 4) continue;
+        if (
+          dn.endsWith(normalized) ||
+          normalized.endsWith(dn) ||
+          dn.startsWith(normalized) ||
+          normalized.startsWith(dn)
+        ) {
+          matches.push(declared);
+        }
+      }
+      if (matches.length === 1) {
+        logger.warn("[parser] Fuzzy-matched tool name to declared tool (suffix/prefix)", {
+          emittedToolName: name,
+          matchedToolName: matches[0],
+          declaredTools: this.declaredToolNames,
+        });
+        return matches[0];
+      }
+    }
+
     return null;
   }
 
@@ -1744,7 +1772,7 @@ export class StreamingToolParser {
   ): void {
     const literalBlock = `${this.currentOpenTag}${content}${closed ? this.currentCloseTag : ""}`;
     if (isToolcallDebugEnabled()) {
-      logger.debug("[parser] preserving literal tool_call block as text", {
+      logger.debug("[parser] dropping literal tool_call block instead of leaking markup to client", {
         reason,
         openTag: this.currentOpenTag,
         contentPreview: content.trim().substring(0, 300),
@@ -1752,9 +1780,14 @@ export class StreamingToolParser {
       });
     }
 
+    // Never emit the literal block as visible text: OpenAI-compatible
+    // clients cannot execute undeclared tools, and the raw markup otherwise
+    // lands in the transcript (and gets replayed into history). The call is
+    // already recorded as malformed by callers, so auto-retry still fires.
+    // Only the lead-in prose before the tag is restored.
+    this.discardPendingToolCallDeltas();
     if (this.emittedToolCallCount === 0) {
       result.text += this.pendingLeadIn;
-      result.text += literalBlock;
     }
 
     // Count undeclared/malformed tool calls toward the per-turn cap.
