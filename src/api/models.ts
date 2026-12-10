@@ -143,13 +143,29 @@ async function loadModelsWithVariants(): Promise<{
 }> {
   const accountId = getPreferredModelsAccountId();
   let models: PublicModel[] = [];
-  try {
-    models = (await fetchQwenModels(accountId)) as unknown as PublicModel[];
-  } catch {
-    const cached = getAnyCachedQwenModels();
-    if (cached && cached.length > 0) {
-      models = cached as unknown as PublicModel[];
+  // Stale-while-revalidate: /v1/models must answer fast enough for client
+  // model-sync timeouts (OpenCode drops the whole provider from its list
+  // when this endpoint stalls). On a cold cache the live fetch can wait on
+  // browser init / header capture for tens of seconds, so never block the
+  // response on it: serve cache (or the static fallback catalog) now and
+  // refresh in the background (deduped inside fetchQwenModels).
+  const cached = getAnyCachedQwenModels();
+  if (cached && cached.length > 0) {
+    models = cached as unknown as PublicModel[];
+    void fetchQwenModels(accountId).catch(() => undefined);
+  } else {
+    const live = await Promise.race([
+      fetchQwenModels(accountId).catch(
+        () => [] as Awaited<ReturnType<typeof fetchQwenModels>>,
+      ),
+      new Promise<Awaited<ReturnType<typeof fetchQwenModels>>>((resolve) =>
+        setTimeout(() => resolve([]), 3_000),
+      ),
+    ]);
+    if (live.length > 0) {
+      models = live as unknown as PublicModel[];
     } else {
+      void fetchQwenModels(accountId).catch(() => undefined);
       models = DEFAULT_FALLBACK_MODELS.map((id) => ({
         id,
         object: "model",

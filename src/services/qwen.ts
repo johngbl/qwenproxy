@@ -2808,7 +2808,24 @@ export async function fetchRemoteQwenChats(
   }
 }
 
+const modelsInFlight = new Map<string, Promise<PublicQwenModel[]>>();
+
 export async function fetchQwenModels(
+  accountId?: string,
+): Promise<PublicQwenModel[]> {
+  const cacheKey = accountId || "global";
+  const existing = modelsInFlight.get(cacheKey);
+  if (existing) return existing;
+  const promise = fetchQwenModelsInternal(accountId).finally(() => {
+    if (modelsInFlight.get(cacheKey) === promise) {
+      modelsInFlight.delete(cacheKey);
+    }
+  });
+  modelsInFlight.set(cacheKey, promise);
+  return promise;
+}
+
+async function fetchQwenModelsInternal(
   accountId?: string,
 ): Promise<PublicQwenModel[]> {
   const cacheKey = accountId || "global";
