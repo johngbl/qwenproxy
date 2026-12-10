@@ -26,6 +26,10 @@ const CAPTCHA_EVENT_EMOJI: Record<string, string> = {
   recovery_not_solved: "⚠️",
   recovery_failed: "❌",
   aliyun_detected: "🧩",
+  connect_detected: "🧩",
+  connect_geometry: "📐",
+  connect_solve_succeeded: "✅",
+  connect_solve_failed: "❌",
   aliyun_offset_failed: "📐",
   aliyun_geometry: "📐",
   aliyun_solve_succeeded: "✅",
@@ -183,6 +187,25 @@ export const ALIYUN_PUZZLE_BACKGROUND_SELECTOR = "#puzzle-captcha-question-img, 
 export const ALIYUN_PUZZLE_PIECE_SELECTOR = ".puzzle-captcha-puzzle img, #aliyunCaptcha-puzzle, #puzzle-captcha-puzzle img";
 export const ALIYUN_PUZZLE_SLIDER_SELECTOR = "#puzzle-captcha-btn, .puzzle-captcha-slider .button, #aliyunCaptcha-sliding-slider";
 export const ALIYUN_PUZZLE_TRACK_SELECTOR = ".puzzle-captcha-slider, #aliyunCaptcha-sliding-body";
+/**
+ * Aliyun "connect them in order" click challenge: a strip canvas shows 4
+ * target icons in sequence and a 3x3 grid of icon canvases below; the user
+ * clicks the matching tiles in strip order. Served on the top-level punish
+ * page (and potentially inside the dialog iframe) for higher-risk sessions
+ * where a corrupted/stale bx-ua is presented — a third widget shape next to
+ * the NC slider and the jigsaw puzzle.
+ */
+export const CONNECT_CAPTCHA_CONTAINER_SELECTOR = ".connect-captcha-container";
+export const CONNECT_QUESTION_CANVAS_SELECTOR = "#connect-question-canvas";
+export const CONNECT_TILE_SELECTOR_PREFIX = "#connect-grid-";
+const CONNECT_RESULT_SELECTOR = ".connect-captcha-result";
+const CONNECT_REFRESH_SELECTOR = "#connect-refresh";
+export const CONNECT_CAPTCHA_SELECTORS = [
+  CONNECT_CAPTCHA_CONTAINER_SELECTOR,
+  CONNECT_QUESTION_CANVAS_SELECTOR,
+  `${CONNECT_TILE_SELECTOR_PREFIX}0`,
+] as const;
+
 export const ALIYUN_WAF_BLOCK_SELECTORS = [
   ALIYUN_WAF_CAPTCHA_SELECTOR,
   ALIYUN_WAF_CAPTCHA_WIDGET,
@@ -288,11 +311,12 @@ async function resolveChallengeFrame(
 }
 
 /**
- * Wait for whichever widget the dialog iframe actually serves: the NC slider
- * or the AWSC jigsaw. The inject happens after the iframe appears (the
- * punish document starts with an empty captcha container), so visibility is
- * re-checked between short NC waits instead of burning the whole timeout on
- * a slider selector that may never exist in this widget variant.
+ * Wait for whichever widget the dialog iframe actually serves: the NC slider,
+ * the AWSC jigsaw, or the connect-order click grid. The inject happens after
+ * the iframe appears (the punish document starts with an empty captcha
+ * container), so visibility is re-checked between short NC waits instead of
+ * burning the whole timeout on a slider selector that may never exist in
+ * this widget variant.
  */
 async function waitForIframeSliderOrPuzzle(
   frame: BaxiaLocatorContext,
@@ -301,9 +325,16 @@ async function waitForIframeSliderOrPuzzle(
 ): Promise<
   | { kind: "baxia" }
   | { kind: "puzzle"; detected: { selector: string; locator: Locator } }
+  | { kind: "connect"; detected: { selector: string; locator: Locator } }
 > {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
+    const connect = await findVisibleLocatorInRoot(
+      frame,
+      CONNECT_CAPTCHA_SELECTORS,
+    );
+    if (connect) return { kind: "connect", detected: connect };
+
     const puzzle = await findVisibleLocatorInRoot(
       frame,
       ALIYUN_WAF_BLOCK_SELECTORS,
@@ -1013,6 +1044,658 @@ async function solveAliyunWafCaptchaUnlocked(
   return false;
 }
 
+// ─── Connect-order click challenge ───────────────────────────────────────────
+
+export interface ConnectOrderAnalysis {
+  ok: boolean;
+  /** Cosine similarity matrix, targets (strip order) x tiles (grid order). */
+  matrix?: number[][];
+  targetCov?: number[];
+  tileCov?: number[];
+  reason?: string;
+}
+
+/**
+ * Greedy global assignment of strip targets to grid tiles from a similarity
+ * matrix: repeatedly take the best remaining (target, tile) pair. Targets
+ * are a subset of the 9 distinct grid icons, so a one-to-one assignment is
+ * the right shape even when a single row's argmax collides.
+ */
+export function assignConnectOrder(matrix: number[][]): number[] {
+  const targets = matrix.length;
+  const tiles = matrix[0]?.length ?? 0;
+  const order = new Array<number>(targets).fill(-1);
+  const usedTargets = new Set<number>();
+  const usedTiles = new Set<number>();
+  for (let step = 0; step < targets; step++) {
+    let bestValue = -Infinity;
+    let bestTarget = -1;
+    let bestTile = -1;
+    for (let t = 0; t < targets; t++) {
+      if (usedTargets.has(t)) continue;
+      const row = matrix[t] ?? [];
+      for (let g = 0; g < tiles; g++) {
+        if (usedTiles.has(g)) continue;
+        const value = row[g] ?? -Infinity;
+        if (value > bestValue) {
+          bestValue = value;
+          bestTarget = t;
+          bestTile = g;
+        }
+      }
+    }
+    if (bestTarget < 0 || bestTile < 0) break;
+    usedTargets.add(bestTarget);
+    usedTiles.add(bestTile);
+    order[bestTarget] = bestTile;
+  }
+  return order;
+}
+
+/**
+ * Read the connect-order widget's canvases and score every strip target
+ * against every grid tile. Strip icons are dark strokes on gold noise
+ * (segmented by ink-column clusters, equal quarters as fallback); tile
+ * icons are saturated strokes whose hues vary per icon (pink, purple,
+ * faint pastels) on textured noise, so ink is detected adaptively as color
+ * distance from each canvas' own median background. Each side is reduced to
+ * an ink mask resized to 32x32, and the matrix holds Pearson correlations
+ * between strip and tile descriptors.
+ * Waits inside the page until the canvases are actually painted — the
+ * widget injects canvases first and draws icons after its assets load.
+ */
+export async function computeConnectOrderMatrix(
+  evaluator: Page | Frame,
+): Promise<ConnectOrderAnalysis> {
+  return evaluator.evaluate(
+    async (): Promise<ConnectOrderAnalysis> => {
+      const question = document.getElementById("connect-question-canvas") as HTMLCanvasElement | null;
+      if (!question || !question.width || !question.height) {
+        return { ok: false, reason: "missing question canvas" };
+      }
+      const tiles: HTMLCanvasElement[] = [];
+      for (let i = 0; i < 9; i++) {
+        const tile = document.getElementById("connect-grid-" + i) as HTMLCanvasElement | null;
+        if (!tile) return { ok: false, reason: "missing tile canvas " + i };
+        tiles.push(tile);
+      }
+      let qctx: CanvasRenderingContext2D | null = null;
+      const tileCtxs: Array<CanvasRenderingContext2D | null> = [];
+      try {
+        qctx = question.getContext("2d");
+        for (const tile of tiles) tileCtxs.push(tile.getContext("2d"));
+      } catch {
+        return { ok: false, reason: "no 2d context" };
+      }
+      if (!qctx || tileCtxs.some((c) => !c)) {
+        return { ok: false, reason: "no 2d context" };
+      }
+      // Wait until painted: transparent (alpha 0) canvases mean the widget's
+      // icon assets have not been drawn yet.
+      const paintDeadline = Date.now() + 20_000;
+      let painted = false;
+      let dbgStripAlpha = -1;
+      let dbgTileAlphaMin = -1;
+      while (Date.now() < paintDeadline) {
+        let allPainted = true;
+        try {
+          const qd = qctx.getImageData(0, 0, question.width, question.height).data;
+          let opaque = 0;
+          let sampled = 0;
+          for (let i = 3; i < qd.length; i += 4 * 97) {
+            sampled++;
+            if (qd[i] > 10) opaque++;
+          }
+          dbgStripAlpha = sampled ? Math.round((opaque / sampled) * 100) / 100 : -1;
+          if (!sampled || opaque / sampled < 0.8) allPainted = false;
+          if (allPainted) {
+            let tileMin = 1;
+            for (const tile of tiles) {
+              const td = tile.getContext("2d")!.getImageData(0, 0, tile.width, tile.height).data;
+              let topaque = 0;
+              let tsampled = 0;
+              for (let i = 3; i < td.length; i += 4 * 131) {
+                tsampled++;
+                if (td[i] > 10) topaque++;
+              }
+              const frac = tsampled ? topaque / tsampled : 0;
+              if (frac < tileMin) tileMin = frac;
+              if (!tsampled || frac < 0.8) {
+                allPainted = false;
+                break;
+              }
+            }
+            dbgTileAlphaMin = Math.round(tileMin * 100) / 100;
+          }
+          if (allPainted) {
+            // Backgrounds can paint a beat before the strip icons; require
+            // sampled dark ink on the strip before trusting descriptors.
+            // (Tile ink is hue-variable per icon, so no fixed-hue gate here —
+            // descriptors use per-canvas adaptive ink below.)
+            let stripInk = 0;
+            for (let i = 0; i < qd.length; i += 4 * 53) {
+              const lum = 0.299 * qd[i] + 0.587 * qd[i + 1] + 0.114 * qd[i + 2];
+              if (qd[i + 3] > 10 && lum < 140) stripInk++;
+            }
+            if (stripInk < 2) allPainted = false;
+          }
+        } catch {
+          return { ok: false, reason: "canvas tainted" };
+        }
+        if (allPainted) {
+          painted = true;
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
+      if (!painted) {
+        return {
+          ok: false,
+          reason: `widget not painted stripAlpha=${dbgStripAlpha} tileAlphaMin=${dbgTileAlphaMin}`,
+        };
+      }
+
+      const qdata = qctx.getImageData(0, 0, question.width, question.height).data;
+      // Segment the strip by dark-ink column clusters (4px buckets).
+      const bucketW = 4;
+      const bucketCount = Math.ceil(question.width / bucketW);
+      const profile: number[] = [];
+      for (let b = 0; b < bucketCount; b++) profile.push(0);
+      for (let y = 0; y < question.height; y++) {
+        for (let x = 0; x < question.width; x++) {
+          const i = (y * question.width + x) * 4;
+          const lum = 0.299 * qdata[i] + 0.587 * qdata[i + 1] + 0.114 * qdata[i + 2];
+          if (lum < 110) profile[Math.floor(x / bucketW)]++;
+        }
+      }
+      const runs: Array<[number, number]> = [];
+      let runStart = -1;
+      let lastInk = -1;
+      for (let b = 0; b < bucketCount; b++) {
+        if (profile[b] > 0) {
+          if (runStart < 0) runStart = b;
+          lastInk = b;
+        } else if (runStart >= 0 && b - lastInk > 2) {
+          runs.push([runStart * bucketW, Math.min(question.width, (lastInk + 1) * bucketW)]);
+          runStart = -1;
+          lastInk = -1;
+        }
+      }
+      if (runStart >= 0) {
+        runs.push([runStart * bucketW, Math.min(question.width, (lastInk + 1) * bucketW)]);
+      }
+      const segments: Array<{ x0: number; w: number }> = [];
+      if (runs.length === 4) {
+        for (const [rx0, rx1] of runs) {
+          const x0 = Math.max(0, rx0 - 3);
+          const x1 = Math.min(question.width, rx1 + 3);
+          segments.push({ x0, w: x1 - x0 });
+        }
+      } else {
+        const cellW = question.width / 4;
+        for (let t = 0; t < 4; t++) {
+          segments.push({ x0: Math.floor(t * cellW), w: Math.floor(cellW) });
+        }
+      }
+
+      const SIZE = 32;
+      const items: Array<{
+        mode: number;
+        data: Uint8ClampedArray;
+        sw: number;
+        sh: number;
+        x0: number;
+        y0: number;
+        w: number;
+        h: number;
+      }> = [];
+      for (const seg of segments) {
+        items.push({ mode: 0, data: qdata, sw: question.width, sh: question.height, x0: seg.x0, y0: 0, w: seg.w, h: question.height });
+      }
+      for (let t = 0; t < tiles.length; t++) {
+        const tile = tiles[t];
+        const td = tileCtxs[t]!.getImageData(0, 0, tile.width, tile.height).data;
+        items.push({ mode: 1, data: td, sw: tile.width, sh: tile.height, x0: 0, y0: 0, w: tile.width, h: tile.height });
+      }
+      const descs: number[][] = [];
+      const covs: number[] = [];
+      for (const item of items) {
+        const mask = document.createElement("canvas");
+        mask.width = item.w;
+        mask.height = item.h;
+        const mctx = mask.getContext("2d");
+        if (!mctx) return { ok: false, reason: "no mask context" };
+        const img = mctx.createImageData(item.w, item.h);
+        // Smooth 2x down/up first: both backgrounds are heavy per-pixel
+        // grain, while icon strokes are coherent — averaging kills grain
+        // variance and keeps strokes, which hard thresholds cannot separate.
+        const smoothSrc = document.createElement("canvas");
+        smoothSrc.width = item.w;
+        smoothSrc.height = item.h;
+        const ssctx = smoothSrc.getContext("2d");
+        if (!ssctx) return { ok: false, reason: "no smooth context" };
+        const sImg = ssctx.createImageData(item.w, item.h);
+        for (let y = 0; y < item.h; y++) {
+          for (let x = 0; x < item.w; x++) {
+            const si = ((item.y0 + y) * item.sw + item.x0 + x) * 4;
+            const di = (y * item.w + x) * 4;
+            sImg.data[di] = item.data[si];
+            sImg.data[di + 1] = item.data[si + 1];
+            sImg.data[di + 2] = item.data[si + 2];
+            sImg.data[di + 3] = item.data[si + 3];
+          }
+        }
+        ssctx.putImageData(sImg, 0, 0);
+        const half = document.createElement("canvas");
+        half.width = Math.max(1, Math.round(item.w / 2));
+        half.height = Math.max(1, Math.round(item.h / 2));
+        const hctx = half.getContext("2d");
+        if (!hctx) return { ok: false, reason: "no smooth context" };
+        hctx.drawImage(smoothSrc, 0, 0, half.width, half.height);
+        const smoothBack = document.createElement("canvas");
+        smoothBack.width = item.w;
+        smoothBack.height = item.h;
+        const bctx = smoothBack.getContext("2d");
+        if (!bctx) return { ok: false, reason: "no smooth context" };
+        bctx.drawImage(half, 0, 0, item.w, item.h);
+        const sdata = bctx.getImageData(0, 0, item.w, item.h).data;
+        // Adaptive ink: distance from this canvas' own median color. Icon
+        // hues vary per tile (pink, purple, faint pastels) and strip colors
+        // vary per challenge (gold, green), so no fixed hue/luminance rule
+        // survives contact with all variants; the median is the textured
+        // background either way, and strokes deviate from it strongly.
+        const histR: number[] = [];
+        const histG: number[] = [];
+        const histB: number[] = [];
+        const histL: number[] = [];
+        for (let b = 0; b < 256; b++) {
+          histR.push(0);
+          histG.push(0);
+          histB.push(0);
+          histL.push(0);
+        }
+        let sampleCount = 0;
+        for (let y = 0; y < item.h; y += 3) {
+          for (let x = 0; x < item.w; x += 3) {
+            const si = (y * item.w + x) * 4;
+            if (sdata[si + 3] <= 10) continue;
+            histR[sdata[si]]++;
+            histG[sdata[si + 1]]++;
+            histB[sdata[si + 2]]++;
+            histL[Math.round(0.299 * sdata[si] + 0.587 * sdata[si + 1] + 0.114 * sdata[si + 2])]++;
+            sampleCount++;
+          }
+        }
+        let medR = 0;
+        let medG = 0;
+        let medB = 0;
+        let medLum = 0;
+        if (sampleCount > 0) {
+          const half = sampleCount / 2;
+          let accR = 0;
+          let accG = 0;
+          let accB = 0;
+          let accL = 0;
+          let foundR = false;
+          let foundG = false;
+          let foundB = false;
+          let foundL = false;
+          for (let v = 0; v < 256; v++) {
+            if (!foundR) {
+              accR += histR[v];
+              if (accR >= half) {
+                medR = v;
+                foundR = true;
+              }
+            }
+            if (!foundG) {
+              accG += histG[v];
+              if (accG >= half) {
+                medG = v;
+                foundG = true;
+              }
+            }
+            if (!foundB) {
+              accB += histB[v];
+              if (accB >= half) {
+                medB = v;
+                foundB = true;
+              }
+            }
+            if (!foundL) {
+              accL += histL[v];
+              if (accL >= half) {
+                medLum = v;
+                foundL = true;
+              }
+            }
+          }
+        }
+        let ink = 0;
+        let minX = item.w;
+        let minY = item.h;
+        let maxX = -1;
+        let maxY = -1;
+        for (let y = 0; y < item.h; y++) {
+          for (let x = 0; x < item.w; x++) {
+            const si = (y * item.w + x) * 4;
+            let frac = 0;
+            let hard = false;
+            if (sdata[si + 3] > 10) {
+              if (item.mode === 0) {
+                const lum = 0.299 * sdata[si] + 0.587 * sdata[si + 1] + 0.114 * sdata[si + 2];
+                frac = Math.min(1, Math.max(0, (medLum - lum) / 55));
+                hard = lum < medLum - 35;
+              } else {
+                const dr = sdata[si] - medR;
+                const dg = sdata[si + 1] - medG;
+                const db = sdata[si + 2] - medB;
+                const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+                frac = Math.min(1, dist / 55);
+                hard = dist > 25;
+              }
+            }
+            if (hard) {
+              ink++;
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+            const v = Math.round(frac * 255);
+            const di = (y * item.w + x) * 4;
+            img.data[di] = v;
+            img.data[di + 1] = v;
+            img.data[di + 2] = v;
+            img.data[di + 3] = 255;
+          }
+        }
+        mctx.putImageData(img, 0, 0);
+        // Crop to the hard-ink bounding box tracked above before resizing:
+        // strip segments are tight crops while tiles are full canvases, so
+        // without this normalization the same icon lands at different
+        // scale/offset and similarity collapses even for correct matches.
+        const small = document.createElement("canvas");
+        small.width = SIZE;
+        small.height = SIZE;
+        const sctx = small.getContext("2d");
+        if (!sctx) return { ok: false, reason: "no small context" };
+        sctx.fillStyle = "#000";
+        sctx.fillRect(0, 0, SIZE, SIZE);
+        if (maxX >= 0) {
+          const padX = Math.max(2, Math.round((maxX - minX + 1) * 0.12));
+          const padY = Math.max(2, Math.round((maxY - minY + 1) * 0.12));
+          const cx0 = Math.max(0, minX - padX);
+          const cy0 = Math.max(0, minY - padY);
+          const cx1 = Math.min(item.w - 1, maxX + padX);
+          const cy1 = Math.min(item.h - 1, maxY + padY);
+          sctx.drawImage(mask, cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1, 0, 0, SIZE, SIZE);
+        }
+        const sd = sctx.getImageData(0, 0, SIZE, SIZE).data;
+        const desc: number[] = [];
+        for (let i = 0; i < SIZE * SIZE; i++) desc.push(sd[i * 4] / 255);
+        descs.push(desc);
+        covs.push(Math.round((ink / (item.w * item.h)) * 1000) / 10);
+      }
+      // Pearson correlation (mean-subtracted): continuous ink values carry a
+      // roughly uniform noise floor from the grainy backgrounds, which
+      // cosine similarity would count as shared signal; Pearson cancels it.
+      const means: number[] = [];
+      for (const desc of descs) {
+        let sum = 0;
+        for (let i = 0; i < SIZE * SIZE; i++) sum += desc[i];
+        means.push(sum / (SIZE * SIZE));
+      }
+      const matrix: number[][] = [];
+      for (let t = 0; t < 4; t++) {
+        const rowArr: number[] = [];
+        for (let g = 0; g < 9; g++) {
+          const a = descs[t];
+          const b = descs[4 + g];
+          const ma = means[t];
+          const mb = means[4 + g];
+          let covAB = 0;
+          let varA = 0;
+          let varB = 0;
+          for (let i = 0; i < SIZE * SIZE; i++) {
+            const da = a[i] - ma;
+            const db = b[i] - mb;
+            covAB += da * db;
+            varA += da * da;
+            varB += db * db;
+          }
+          const denom = Math.sqrt(varA) * Math.sqrt(varB);
+          rowArr.push(denom > 0 ? Math.round((covAB / denom) * 10000) / 10000 : 0);
+        }
+        matrix.push(rowArr);
+      }
+      return {
+        ok: true,
+        matrix,
+        targetCov: covs.slice(0, 4),
+        tileCov: covs.slice(4),
+      };
+    },
+  );
+}
+
+async function waitForConnectSolved(
+  root: BaxiaLocatorContext,
+  container: Locator,
+  timeoutMs: number,
+  options: { page?: Page | null; iframeLocator?: Locator | null } = {},
+): Promise<boolean> {
+  const resultLocator = root.locator(CONNECT_RESULT_SELECTOR).first();
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (true) {
+    if (!(await isVisible(container))) return true;
+    if (options.iframeLocator && !(await isVisible(options.iframeLocator))) {
+      return true;
+    }
+    try {
+      const topPage = options.page;
+      if (topPage && typeof topPage.url === "function") {
+        const u = topPage.url();
+        if (u && !u.includes("_____tmd_____") && !u.includes("punish")) {
+          return true;
+        }
+      }
+    } catch {}
+    if (await isVisible(resultLocator)) {
+      const classAttr =
+        typeof resultLocator.getAttribute === "function"
+          ? (await resultLocator.getAttribute("class").catch(() => "")) ?? ""
+          : "";
+      const text =
+        typeof resultLocator.textContent === "function"
+          ? (await resultLocator.textContent().catch(() => "")) ?? ""
+          : "";
+      if (/\b(?:fail|error)\b/i.test(classAttr) || isFailureResultText(text)) {
+        return false;
+      }
+      if (/\b(?:success|ok|verified)\b/i.test(classAttr) || isSuccessResultText(text)) {
+        return true;
+      }
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(Math.min(120, Math.max(1, deadline - Date.now())));
+  }
+}
+
+/**
+ * Solve the connect-order click challenge: match each strip icon to its
+ * grid tile by ink-mask similarity, then click the tiles in strip order
+ * with physical mouse events. Runs unlocked internally (callers already
+ * hold the captcha mouse lock on the Baxia path).
+ */
+async function solveConnectOrderUnlocked(
+  page: Page,
+  options: BaxiaSolverOptions = {},
+  preDetected?: {
+    selector: string;
+    locator: Locator;
+    frameContext?: AliyunFrameContext;
+  } | null,
+): Promise<boolean> {
+  const maxAttempts = Math.max(
+    1,
+    Math.min(5, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS),
+  );
+  const retryDelayMs = Math.max(
+    0,
+    options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+  );
+  const settleMs = Math.max(0, options.settleMs ?? DEFAULT_SETTLE_MS);
+  const sliderTimeoutMs = Math.max(
+    500,
+    options.sliderTimeoutMs ?? DEFAULT_SLIDER_TIMEOUT_MS,
+  );
+
+  const frameContext = preDetected?.frameContext;
+  const root: BaxiaLocatorContext = frameContext?.locatorContext ?? page;
+  const detected: {
+    selector: string;
+    locator: Locator;
+    frameContext?: AliyunFrameContext;
+  } | null =
+    preDetected ??
+    (await findVisibleLocatorInRoot(root, CONNECT_CAPTCHA_SELECTORS));
+  if (!detected) return false;
+  const container = detected.locator;
+  if (!(await isVisible(container))) return false;
+  logBaxiaCaptcha("connect_detected", { selector: detected.selector });
+
+  if (frameContext && !frameContext.frame) {
+    frameContext.frame = await resolveChallengeFrame(
+      page,
+      frameContext.iframeLocator,
+    ).catch(() => null);
+  }
+  const evaluator: Page | Frame = frameContext?.frame ?? page;
+
+  if (typeof page.evaluate === "function") {
+    await page
+      .evaluate(() => {
+        try {
+          if (document.exitPointerLock) document.exitPointerLock();
+          window.focus();
+        } catch {}
+      })
+      .catch(() => {});
+  }
+
+  let lastReason = "unknown";
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (typeof page.isClosed === "function" && page.isClosed()) {
+      lastReason = "page_closed";
+      break;
+    }
+    try {
+      const analysis = await computeConnectOrderMatrix(evaluator);
+      const matrix = analysis.matrix;
+      if (
+        !analysis.ok ||
+        !matrix ||
+        matrix.length !== 4 ||
+        matrix.some((row) => !Array.isArray(row) || row.length !== 9)
+      ) {
+        lastReason = analysis.reason || "matrix_unavailable";
+        logBaxiaCaptcha("connect_geometry", { attempt, reason: lastReason });
+      } else {
+        const order = assignConnectOrder(matrix);
+        const bestScores = matrix.map((row) => {
+          const sorted = [...row].sort((a, b) => b - a);
+          return Number((sorted[0] ?? 0).toFixed(2));
+        });
+        logBaxiaCaptcha("connect_geometry", {
+          attempt,
+          order: order.join("-"),
+          best: bestScores.join(","),
+          cov: `${(analysis.targetCov ?? []).join("/")}|${(analysis.tileCov ?? []).join("/")}`,
+        });
+        let boundsMissing = false;
+        for (const tileIndex of order) {
+          const tile = root
+            .locator(`${CONNECT_TILE_SELECTOR_PREFIX}${tileIndex}`)
+            .first();
+          const box = await tile
+            .boundingBox({ timeout: sliderTimeoutMs })
+            .catch(() => null);
+          if (!box) {
+            boundsMissing = true;
+            break;
+          }
+          const cx = box.x + box.width / 2;
+          const cy = box.y + box.height / 2;
+          await page.mouse.move(cx, cy);
+          await page.mouse.down();
+          await sleep(60);
+          await page.mouse.up();
+          await sleep(350 + Math.random() * 350);
+        }
+        if (boundsMissing) {
+          lastReason = "bounds_unavailable";
+        } else if (
+          await waitForConnectSolved(
+            root,
+            container,
+            Math.max(settleMs, 3_000),
+            frameContext
+              ? { iframeLocator: frameContext.iframeLocator ?? null }
+              : { page },
+          )
+        ) {
+          logBaxiaCaptcha(
+            "connect_solve_succeeded",
+            { attempt, order: order.join("-") },
+            true,
+          );
+          return true;
+        } else {
+          lastReason = "not_solved";
+        }
+      }
+    } catch (error) {
+      lastReason = error instanceof Error ? error.name : "UnknownError";
+      const detail = sanitizeCaptchaErrorDetail(error);
+      logBaxiaCaptcha("connect_geometry", {
+        attempt,
+        error: lastReason,
+        detail,
+      });
+      if (/has been closed|page closed|target closed/i.test(detail)) {
+        break;
+      }
+    }
+
+    if (attempt < maxAttempts) {
+      const refresh = root.locator(CONNECT_REFRESH_SELECTOR).first();
+      if (await isVisible(refresh)) {
+        await refresh.click({ force: true }).catch(() => {});
+      }
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
+    }
+  }
+
+  logBaxiaCaptcha(
+    "connect_solve_failed",
+    { attempts: maxAttempts, reason: lastReason },
+    true,
+  );
+  return false;
+}
+
+export async function solveConnectOrderCaptcha(
+  page: Page,
+  options: BaxiaSolverOptions = {},
+): Promise<boolean> {
+  const detected = await findVisibleLocator(page, CONNECT_CAPTCHA_SELECTORS);
+  if (!detected) return false;
+  return withCaptchaMouseLock(() =>
+    solveConnectOrderUnlocked(page, options, detected),
+  );
+}
+
 /** Aliyun's widget lives only on the auth page and renders quickly; probing it
  * for the whole Baxia budget would leave the NC dialog unsolved. */
 const ALIYUN_PROBE_MAX_WAIT_MS = 2_000;
@@ -1042,6 +1725,16 @@ export async function solveVisibleCaptcha(
     if (aliyunDetected) {
       return await withCaptchaMouseLock(() =>
         solveAliyunWafCaptchaUnlocked(page, options, aliyunDetected),
+      );
+    }
+
+    const connectDetected = await findVisibleLocator(
+      page,
+      CONNECT_CAPTCHA_SELECTORS,
+    );
+    if (connectDetected) {
+      return await withCaptchaMouseLock(() =>
+        solveConnectOrderUnlocked(page, options, connectDetected),
       );
     }
 
@@ -1365,11 +2058,36 @@ async function solveBaxiaCaptchaUnlocked(
               },
             });
           }
+          if (found.kind === "connect") {
+            const childFrame = await resolveChallengeFrame(
+              page,
+              detected.target.locator,
+            ).catch(() => null);
+            return await solveConnectOrderUnlocked(page, options, {
+              selector: found.detected.selector,
+              locator: found.detected.locator,
+              frameContext: {
+                locatorContext: frame,
+                frame: childFrame,
+                iframeLocator: detected.target.locator,
+              },
+            });
+          }
           logBaxiaCaptcha("slider_found");
           sliderFoundReported = true;
         }
       } else {
-        // Top-level document: could be Baxia slider or Aliyun puzzle slider
+        // Top-level document: could be Baxia slider, Aliyun puzzle slider, or
+        // the connect-order click grid (no slider exists in that variant, so
+        // check it before the unified slider wait burns the whole timeout).
+        const connectDetected = await findVisibleLocator(
+          page,
+          CONNECT_CAPTCHA_SELECTORS,
+        );
+        if (connectDetected) {
+          return await solveConnectOrderUnlocked(page, options, connectDetected);
+        }
+
         const aliyunSlider = page.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
         const baxiaSlider = page.locator(BAXIA_SLIDER_SELECTOR).first();
         const unified = page

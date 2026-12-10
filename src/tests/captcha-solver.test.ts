@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { FrameLocator, Locator, Page } from "patchright";
 import {
+  assignConnectOrder,
   computeAliyunPuzzleOffset,
   extractBaxiaChallengeUrl,
   solveAliyunWafCaptcha,
@@ -1725,5 +1726,91 @@ test("solveAliyunWafCaptcha skips adjustTargetX rescaling when piece has active 
     else (globalThis as any).document = prevDoc;
     if (prevGetComputedStyle === undefined) delete (globalThis as any).getComputedStyle;
     else (globalThis as any).getComputedStyle = prevGetComputedStyle;
+  }
+});
+
+test("assignConnectOrder resolves row conflicts by global best pair first", () => {
+  // target0 and target1 both prefer tile2; the stronger pair (target1=0.95)
+  // wins it and target0 falls back to its next best tile5.
+  const matrix = [
+    [0.1, 0.1, 0.9, 0.1, 0.1, 0.8, 0.1, 0.1, 0.1],
+    [0.1, 0.1, 0.95, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+    [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.9, 0.1, 0.1],
+    [0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+  ];
+  assert.deepEqual(assignConnectOrder(matrix), [5, 2, 6, 1]);
+  assert.deepEqual(assignConnectOrder([]), []);
+});
+
+test("connect-order solver clicks tiles in strip order and clears the widget", async () => {
+  let containerVisible = true;
+  const clicks: number[] = [];
+  let lastX = 0;
+  let lastY = 0;
+  const hiddenLoc = locator({ isVisible: async () => false });
+  const containerLoc = locator({
+    isVisible: async () => containerVisible,
+  });
+  const tileLoc = (index: number) =>
+    locator({
+      isVisible: async () => containerVisible,
+      boundingBox: async () => ({
+        x: 80 + index * 10,
+        y: 180,
+        width: 40,
+        height: 40,
+      }),
+    });
+  const matrix = [
+    [0.1, 0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+    [0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+    [0.1, 0.1, 0.1, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1],
+    [0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+  ];
+  const page = {
+    isClosed: () => false,
+    url: () =>
+      "https://chat.qwen.ai/api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc",
+    evaluate: async () => ({ ok: true, matrix }),
+    locator: (selector: string) => {
+      if (selector.includes("connect-captcha-container")) return containerLoc;
+      if (selector.includes("connect-grid-")) {
+        const index = Number(selector.split("connect-grid-")[1]);
+        return tileLoc(index);
+      }
+      return hiddenLoc;
+    },
+    frameLocator: () => ({ locator: () => hiddenLoc }),
+    mouse: {
+      move: async (x: number, y: number) => {
+        lastX = x;
+        lastY = y;
+      },
+      down: async () => undefined,
+      up: async () => {
+        clicks.push(Math.round((lastX - 100) / 10));
+        assert.equal(lastY, 200);
+        if (clicks.length === 4) containerVisible = false;
+      },
+    },
+  } as unknown as Page;
+
+  const captured = captureWarnings();
+  try {
+    const solved = await solveVisibleCaptcha(page, {
+      maxAttempts: 1,
+      waitForMs: 0,
+      retryDelayMs: 0,
+      settleMs: 100,
+    });
+    assert.equal(solved, true);
+    assert.deepEqual(clicks, [2, 0, 5, 1], "tiles clicked in strip-target order");
+    assert.ok(
+      captured.warnings.some((warning) =>
+        warning.startsWith("✅ [Captcha] connect_solve_succeeded"),
+      ),
+    );
+  } finally {
+    captured.restore();
   }
 });
