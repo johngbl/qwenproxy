@@ -297,6 +297,151 @@ test("captcha solver handles the current container with a nested iframe", async 
   }
 });
 
+function iframePuzzlePage(delayed: boolean): {
+  page: Page;
+  stats: { mouseUpCalls: number; ncWaitForCalls: number };
+} {
+  const stats = { mouseUpCalls: 0, ncWaitForCalls: 0 };
+  let puzzleVisible = !delayed;
+  let solved = false;
+  const puzzleNow = () => puzzleVisible && !solved;
+  const puzzleBlock = locator({ isVisible: async () => puzzleNow() });
+  const puzzleSlider = locator({
+    isVisible: async () => puzzleNow(),
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 600, y: 300, width: 48, height: 34 }),
+  });
+  const puzzleTrack = locator({
+    isVisible: async () => puzzleNow(),
+    boundingBox: async () => ({ x: 600, y: 300, width: 320, height: 24 }),
+  });
+  const ncSlider = locator({
+    waitFor: async () => {
+      stats.ncWaitForCalls++;
+      if (delayed) {
+        // Genuine 500ms slice timeout; the widget injects during the wait.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        puzzleVisible = true;
+      }
+      throw new Error("Timeout 500ms exceeded");
+    },
+    boundingBox: async () => ({ x: 600, y: 300, width: 40, height: 40 }),
+  });
+  const hidden = locator();
+  const frame = {
+    locator: (selector: string) => {
+      if (
+        selector.includes(".ok") ||
+        selector.includes(".fail") ||
+        selector.includes("puzzle-captcha-result") ||
+        selector.includes("verified") ||
+        selector.includes("SUCCESS")
+      ) {
+        return hidden;
+      }
+      if (selector.includes("puzzle-captcha-btn")) return puzzleSlider;
+      if (selector.includes("puzzle-captcha-slider")) return puzzleTrack;
+      if (selector.includes("puzzle-captcha-container")) return puzzleBlock;
+      if (selector.includes("nc_1_n1z") || selector.includes(".btn_slide")) {
+        return ncSlider;
+      }
+      if (selector.includes("nc_1_n1t") || selector.includes(".nc_scale")) {
+        return puzzleTrack;
+      }
+      return hidden;
+    },
+  } as unknown as FrameLocator;
+  const visible = () => Promise.resolve(!solved);
+  const dialog = locator({ isVisible: visible });
+  const content = locator({ isVisible: visible });
+  const iframe = locator({ isVisible: visible });
+  const page = pageWithLocators(
+    {
+      ".baxia-dialog": dialog,
+      "#baxia-dialog-content": content,
+      ".baxia-dialog #baxia-dialog-content iframe": iframe,
+    },
+    frame,
+    {
+      move: async () => undefined,
+      down: async () => undefined,
+      up: async () => {
+        stats.mouseUpCalls++;
+        solved = true;
+      },
+    } as unknown as Page["mouse"],
+  );
+  const mainFrame = { url: () => "https://chat.qwen.ai/" };
+  const childFrame = {
+    url: () =>
+      "https://chat.qwen.ai/api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc",
+    evaluate: async () => ({ ok: true, offsetX: 181, naturalWidth: 320 }),
+  };
+  const mutablePage = page as unknown as Record<string, unknown>;
+  mutablePage.frames = () => [mainFrame, childFrame];
+  mutablePage.mainFrame = () => mainFrame;
+  mutablePage.url = () => "https://chat.qwen.ai/";
+  // Top-level document has no puzzle images; geometry must come from the
+  // child frame, so a page-level offset computation would fail the solve.
+  mutablePage.evaluate = async () => ({
+    ok: false,
+    reason: "top-level document has no puzzle images",
+  });
+  return { page, stats };
+}
+
+test("captcha solver delegates an iframe-contained Aliyun jigsaw to the puzzle solver", async () => {
+  const { page, stats } = iframePuzzlePage(false);
+  const captured = captureWarnings();
+  try {
+    const solved = await solveBaxiaCaptcha(page, {
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      settleMs: 100,
+      sliderTimeoutMs: 1_000,
+    });
+    assert.equal(solved, true);
+    assert.equal(stats.mouseUpCalls, 1);
+    assert.equal(
+      stats.ncWaitForCalls,
+      0,
+      "puzzle widget is detected before waiting on the NC slider",
+    );
+    assert.ok(
+      captured.warnings.some(
+        (warning) =>
+          warning.startsWith("✅ [Captcha] aliyun_solve_succeeded") &&
+          warning.includes("distance=181"),
+      ),
+    );
+  } finally {
+    captured.restore();
+  }
+});
+
+test("captcha solver notices a late-injected iframe jigsaw while waiting for the NC slider", async () => {
+  const { page, stats } = iframePuzzlePage(true);
+  const captured = captureWarnings();
+  try {
+    const solved = await solveBaxiaCaptcha(page, {
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      settleMs: 100,
+      sliderTimeoutMs: 1_200,
+    });
+    assert.equal(solved, true);
+    assert.ok(stats.ncWaitForCalls >= 1);
+    assert.equal(stats.mouseUpCalls, 1);
+    assert.ok(
+      captured.warnings.some((warning) =>
+        warning.startsWith("✅ [Captcha] aliyun_solve_succeeded"),
+      ),
+    );
+  } finally {
+    captured.restore();
+  }
+});
+
 test("captcha solver handles a standalone NC document without an iframe", async () => {
   let challengeVisible = true;
   const challenge = locator({

@@ -1,4 +1,4 @@
-import type { Locator, Page } from "patchright";
+import type { Frame, Locator, Page } from "patchright";
 import { humanDrag, sleep } from "./human-behavior.ts";
 
 
@@ -154,6 +154,19 @@ interface BaxiaChallengeTarget {
   locator: Locator;
 }
 
+/**
+ * Bridges the top-level Aliyun puzzle solver into a Baxia dialog iframe. The
+ * dialog iframe can serve the AWSC jigsaw widget instead of the NC slider
+ * (same punish document, different widget), so locators must run against the
+ * frame locator while image analysis (`evaluate`) must run inside the child
+ * frame's document. `frame` is resolved lazily by the solver when absent.
+ */
+interface AliyunFrameContext {
+  locatorContext: BaxiaLocatorContext;
+  frame?: Frame | null;
+  iframeLocator?: Locator | null;
+}
+
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 1_000;
 const DEFAULT_SETTLE_MS = 2_000;
@@ -192,9 +205,9 @@ interface AliyunPuzzleOffset {
   reason?: string;
 }
 
-async function readAliyunPieceLeft(page: Page): Promise<number | null> {
-  if (typeof page.evaluate !== "function") return null;
-  return page
+async function readAliyunPieceLeft(evaluator: Page | Frame): Promise<number | null> {
+  if (typeof evaluator.evaluate !== "function") return null;
+  return evaluator
     .evaluate((): number | null => {
       const piece = document.querySelector(
         ".puzzle-captcha-puzzle img, #aliyunCaptcha-puzzle, #puzzle-captcha-puzzle img",
@@ -224,6 +237,97 @@ async function findVisibleLocatorWithin(
   }
 }
 
+async function findVisibleLocatorInRoot(
+  root: BaxiaLocatorContext,
+  selectors: readonly string[],
+): Promise<{ selector: string; locator: Locator } | null> {
+  for (const selector of selectors) {
+    const candidate = root.locator(selector).first();
+    if (await isVisible(candidate)) {
+      return { selector, locator: candidate };
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the child Frame behind a dialog iframe element so puzzle geometry
+ * can be evaluated in the widget's own document. Prefers the exact element
+ * handle; falls back to the page's frame list (punish URL first).
+ */
+async function resolveChallengeFrame(
+  page: Page,
+  iframeLocator?: Locator | null,
+): Promise<Frame | null> {
+  try {
+    if (iframeLocator && typeof iframeLocator.elementHandle === "function") {
+      const handle = await iframeLocator.elementHandle().catch(() => null);
+      if (handle && typeof handle.contentFrame === "function") {
+        const frame = await handle.contentFrame().catch(() => null);
+        if (frame) return frame;
+      }
+    }
+  } catch {}
+  try {
+    if (typeof page.frames !== "function") return null;
+    const main = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+    const children = page.frames().filter((f) => f !== main);
+    if (children.length === 0) return null;
+    const score = (f: Frame): number => {
+      let url = "";
+      try {
+        url = f.url();
+      } catch {}
+      return /_____tmd_____|punish|nocaptcha|baxia/i.test(url) ? 2 : 1;
+    };
+    children.sort((a, b) => score(b) - score(a));
+    return children[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Wait for whichever widget the dialog iframe actually serves: the NC slider
+ * or the AWSC jigsaw. The inject happens after the iframe appears (the
+ * punish document starts with an empty captcha container), so visibility is
+ * re-checked between short NC waits instead of burning the whole timeout on
+ * a slider selector that may never exist in this widget variant.
+ */
+async function waitForIframeSliderOrPuzzle(
+  frame: BaxiaLocatorContext,
+  slider: Locator,
+  timeoutMs: number,
+): Promise<
+  | { kind: "baxia" }
+  | { kind: "puzzle"; detected: { selector: string; locator: Locator } }
+> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (true) {
+    const puzzle = await findVisibleLocatorInRoot(
+      frame,
+      ALIYUN_WAF_BLOCK_SELECTORS,
+    );
+    if (puzzle) return { kind: "puzzle", detected: puzzle };
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("slider timeout");
+    const slice = Math.min(500, remaining);
+    const started = Date.now();
+    try {
+      await slider.waitFor({ state: "visible", timeout: slice });
+      return { kind: "baxia" };
+    } catch (error) {
+      // A rejection well before its slice elapsed is a hard failure (strict
+      // mode, closed target), not a still-loading widget — surface it now.
+      // A genuine timeout consumes the slice, so keep polling until deadline.
+      if (Date.now() - started < slice * 0.5) throw error;
+      if (Date.now() >= deadline) throw error;
+      await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+    }
+  }
+}
+
 async function waitForHidden(locator: Locator, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
@@ -250,10 +354,10 @@ function isSuccessResultText(text: string): boolean {
 }
 
 async function inspectPuzzleResultState(
-  page: Page,
+  root: BaxiaLocatorContext,
 ): Promise<"solved" | "failed" | "pending"> {
-  if (typeof page.locator !== "function") return "pending";
-  const result = page.locator(PUZZLE_RESULT_SELECTOR).first();
+  if (typeof root.locator !== "function") return "pending";
+  const result = root.locator(PUZZLE_RESULT_SELECTOR).first();
   if (!(await isVisible(result))) return "pending";
 
   const classAttr =
@@ -275,18 +379,26 @@ async function inspectPuzzleResultState(
 }
 
 async function waitForAliyunSolved(
-  page: Page,
+  root: BaxiaLocatorContext,
   block: Locator,
   timeoutMs: number,
+  options: { page?: Page | null; iframeLocator?: Locator | null } = {},
 ): Promise<boolean> {
-  const successLocator = page.locator(ALIYUN_SUCCESS_SELECTOR).first();
-  const failureLocator = page.locator(ALIYUN_FAILURE_SELECTOR).first();
+  const successLocator = root.locator(ALIYUN_SUCCESS_SELECTOR).first();
+  const failureLocator = root.locator(ALIYUN_FAILURE_SELECTOR).first();
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (true) {
     if (!(await isVisible(block))) return true;
+    // Inside a dialog iframe the outer chat page URL never carries the punish
+    // marker, so the URL shortcut only applies to a top-level page. There the
+    // iframe element itself disappearing is the solved signal instead.
+    if (options.iframeLocator && !(await isVisible(options.iframeLocator))) {
+      return true;
+    }
     try {
-      if (typeof page.url === "function") {
-        const u = page.url();
+      const topPage = options.page;
+      if (topPage && typeof topPage.url === "function") {
+        const u = topPage.url();
         if (u && !u.includes("_____tmd_____") && !u.includes("punish")) {
           return true;
         }
@@ -295,7 +407,7 @@ async function waitForAliyunSolved(
     if (await isVisible(successLocator)) return true;
     if (await isVisible(failureLocator)) return false;
 
-    const puzzleState = await inspectPuzzleResultState(page);
+    const puzzleState = await inspectPuzzleResultState(root);
     if (puzzleState === "solved") return true;
     if (puzzleState === "failed") return false;
 
@@ -311,7 +423,7 @@ async function waitForAliyunSolved(
  * horizontal offset in the image's natural coordinate space.
  */
 export async function computeAliyunPuzzleOffset(
-  page: Page,
+  page: Page | Frame,
 ): Promise<AliyunPuzzleOffset> {
   return page.evaluate(async (): Promise<AliyunPuzzleOffset> => {
     const background = (document.getElementById("puzzle-captcha-question-img") as HTMLImageElement | null) ||
@@ -694,7 +806,11 @@ export async function solveAliyunWafCaptcha(
 async function solveAliyunWafCaptchaUnlocked(
   page: Page,
   options: AliyunWafSolverOptions = {},
-  preDetected?: { selector: string; locator: Locator } | null,
+  preDetected?: {
+    selector: string;
+    locator: Locator;
+    frameContext?: AliyunFrameContext;
+  } | null,
 ): Promise<boolean> {
   const maxAttempts = Math.max(
     1,
@@ -710,7 +826,11 @@ async function solveAliyunWafCaptchaUnlocked(
     options.sliderTimeoutMs ?? DEFAULT_SLIDER_TIMEOUT_MS,
   );
 
-  const detected =
+  const detected: {
+    selector: string;
+    locator: Locator;
+    frameContext?: AliyunFrameContext;
+  } | null =
     preDetected ??
     (await findVisibleLocatorWithin(page, ALIYUN_WAF_BLOCK_SELECTORS, 0));
   if (!detected) return false;
@@ -718,6 +838,19 @@ async function solveAliyunWafCaptchaUnlocked(
   const block = detected.locator;
   if (!(await isVisible(block))) return false;
   logBaxiaCaptcha("aliyun_detected", { selector: detected.selector });
+
+  // Inside a Baxia dialog iframe the widget locators live on the frame
+  // locator, but hole geometry must be read from the child frame document —
+  // the top page document has no puzzle images to analyze.
+  const frameContext = detected.frameContext;
+  const root: BaxiaLocatorContext = frameContext?.locatorContext ?? page;
+  if (frameContext && !frameContext.frame) {
+    frameContext.frame = await resolveChallengeFrame(
+      page,
+      frameContext.iframeLocator,
+    ).catch(() => null);
+  }
+  const evaluator: Page | Frame = frameContext?.frame ?? page;
 
   if (typeof page.evaluate === "function") {
     await page
@@ -737,7 +870,7 @@ async function solveAliyunWafCaptchaUnlocked(
       break;
     }
     try {
-      const offset = await computeAliyunPuzzleOffset(page);
+      const offset = await computeAliyunPuzzleOffset(evaluator);
       if (
         !offset.ok ||
         typeof offset.offsetX !== "number" ||
@@ -750,8 +883,8 @@ async function solveAliyunWafCaptchaUnlocked(
           reason: lastReason,
         });
       } else {
-        const slider = page.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
-        const track = page.locator(ALIYUN_PUZZLE_TRACK_SELECTOR).first();
+        const slider = root.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
+        const track = root.locator(ALIYUN_PUZZLE_TRACK_SELECTOR).first();
         await slider.waitFor({ state: "visible", timeout: sliderTimeoutMs });
         const [sliderBox, trackBox] = await Promise.all([
           slider.boundingBox({ timeout: sliderTimeoutMs }),
@@ -805,7 +938,7 @@ async function solveAliyunWafCaptchaUnlocked(
                     ? async ({ currentX }) => {
                         const pointerMoved = currentX - startX;
                         if (pointerMoved < 10) return null;
-                        const livePieceLeft = await readAliyunPieceLeft(page);
+                        const livePieceLeft = await readAliyunPieceLeft(evaluator);
                         if (typeof livePieceLeft !== "number") return null;
                         const pieceMoved = livePieceLeft - initialPieceLeftCss;
                         if (pieceMoved <= 2) return null;
@@ -824,7 +957,16 @@ async function solveAliyunWafCaptchaUnlocked(
                     : undefined,
               },
             );
-            if (await waitForAliyunSolved(page, block, settleMs)) {
+            if (
+              await waitForAliyunSolved(
+                root,
+                block,
+                settleMs,
+                frameContext
+                  ? { iframeLocator: frameContext.iframeLocator ?? null }
+                  : { page },
+              )
+            ) {
               logBaxiaCaptcha(
                 "aliyun_solve_succeeded",
                 { attempt, distance: dragDistance },
@@ -851,8 +993,8 @@ async function solveAliyunWafCaptchaUnlocked(
     }
 
     if (attempt < maxAttempts) {
-      if (typeof page.locator === "function") {
-        const puzzleResult = page.locator(PUZZLE_RESULT_SELECTOR).first();
+      if (typeof root.locator === "function") {
+        const puzzleResult = root.locator(PUZZLE_RESULT_SELECTOR).first();
         if (await isVisible(puzzleResult)) {
           await waitForHidden(puzzleResult, Math.max(retryDelayMs, 4_000));
         }
@@ -929,13 +1071,7 @@ async function findVisibleLocator(
   page: Page,
   selectors: readonly string[],
 ): Promise<{ selector: string; locator: Locator } | null> {
-  for (const selector of selectors) {
-    const candidate = page.locator(selector).first();
-    if (await isVisible(candidate)) {
-      return { selector, locator: candidate };
-    }
-  }
-  return null;
+  return findVisibleLocatorInRoot(page, selectors);
 }
 
 async function findVisibleIframe(
@@ -1200,10 +1336,35 @@ async function solveBaxiaCaptchaUnlocked(
 
       let slider: Locator;
       if (frameSelector) {
-        // Baxia inside an iframe
+        // Baxia inside an iframe. The dialog iframe does not always serve the
+        // NC slider: AWSC can render its jigsaw widget (puzzle-captcha-*)
+        // inside the same punish document. Waiting only on the NC selector
+        // then times out every attempt while a solvable puzzle sits in the
+        // frame, so poll for either widget and delegate the jigsaw shape to
+        // the Aliyun solver with a frame context (unlocked: this call already
+        // holds the captcha mouse lock).
         slider = frame.locator(BAXIA_SLIDER_SELECTOR);
         if (!sliderFoundReported) {
-          await slider.waitFor({ state: "visible", timeout: sliderTimeoutMs });
+          const found = await waitForIframeSliderOrPuzzle(
+            frame,
+            slider,
+            sliderTimeoutMs,
+          );
+          if (found.kind === "puzzle") {
+            const childFrame = await resolveChallengeFrame(
+              page,
+              detected.target.locator,
+            ).catch(() => null);
+            return await solveAliyunWafCaptchaUnlocked(page, options, {
+              selector: found.detected.selector,
+              locator: found.detected.locator,
+              frameContext: {
+                locatorContext: frame,
+                frame: childFrame,
+                iframeLocator: detected.target.locator,
+              },
+            });
+          }
           logBaxiaCaptcha("slider_found");
           sliderFoundReported = true;
         }
