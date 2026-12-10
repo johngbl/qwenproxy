@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns";
 
 process.env.TEST_MOCK_QWEN_AUTH = "true";
 
@@ -11,6 +12,11 @@ import {
   buildDnsWireQuery,
   parseDnsWireAnswers,
   selectConsensusAnswer,
+  resolveHostEarlyExit,
+  installNodePinnedLookup,
+  EMBEDDED_DNS_HOSTS,
+  CAPTCHA_OPEN_WILDCARD_HOST,
+  type DnsCandidate,
 } from "../core/embedded-dns.ts";
 import { buildChromiumLaunchArgs } from "../services/playwright.ts";
 
@@ -176,4 +182,122 @@ test("selectConsensusAnswer prefers the majority answer over a faster outlier", 
   assert.deepEqual(selected?.ips, ["47.87.58.170", "47.87.8.141"]);
   assert.equal(selectConsensusAnswer([mk("dead", 2500, [])]), null);
   assert.equal(selectConsensusAnswer([]), null);
+});
+
+function fakeCandidates(count: number): DnsCandidate[] {
+  return Array.from({ length: count }, (_, i) => ({
+    kind: "udp" as const,
+    name: `c${i}`,
+    server: "1.1.1.1",
+  }));
+}
+
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+test("resolveHostEarlyExit finishes on 3-provider consensus without waiting for stragglers", async () => {
+  const host = "chat.qwen.ai";
+  const queryFn = async (candidate: DnsCandidate) => {
+    const slow = candidate.name === "c5";
+    await sleepMs(slow ? 400 : 15);
+    return [{ name: host, type: 1, data: slow ? "9.9.9.9" : "1.2.3.4" }];
+  };
+  const started = Date.now();
+  const resolved = await resolveHostEarlyExit(host, fakeCandidates(6), queryFn, {
+    deadlineMs: 2_000,
+    consensusVotes: 3,
+    usableTarget: 99,
+  });
+  assert.ok(Date.now() - started < 300, "must not wait for the 400ms straggler");
+  assert.deepEqual(resolved?.ips, ["1.2.3.4"]);
+});
+
+test("resolveHostEarlyExit finishes once enough usable answers are in", async () => {
+  const host = "chat.qwen.ai";
+  const queryFn = async (candidate: DnsCandidate) => {
+    if (candidate.name === "c5") await sleepMs(400);
+    const idx = Number(candidate.name.slice(1));
+    return [{ name: host, type: 1, data: `10.0.0.${idx + 1}` }];
+  };
+  const started = Date.now();
+  const resolved = await resolveHostEarlyExit(host, fakeCandidates(6), queryFn, {
+    deadlineMs: 2_000,
+    consensusVotes: 99,
+    usableTarget: 5,
+  });
+  assert.ok(Date.now() - started < 300, "5 usable answers are enough to judge");
+  assert.equal(resolved?.ips.length, 1);
+});
+
+test("resolveHostEarlyExit returns null at the deadline when nobody answered", async () => {
+  const host = "chat.qwen.ai";
+  const queryFn = async () => {
+    await sleepMs(300);
+    return [{ name: host, type: 1, data: "1.2.3.4" }];
+  };
+  const started = Date.now();
+  const resolved = await resolveHostEarlyExit(host, fakeCandidates(3), queryFn, {
+    deadlineMs: 80,
+  });
+  assert.ok(Date.now() - started < 250);
+  assert.equal(resolved, null);
+});
+
+test("pinned host list covers the browser critical path plus the captcha wildcard anchor", () => {
+  for (const host of [
+    "chat.qwen.ai",
+    "auth.qwen.ai",
+    "g.alicdn.com",
+    "o.alicdn.com",
+    "assets.alicdn.com",
+    "ynuf.alipay.com",
+    "cf.aliyun.com",
+    "static-captcha-sgp.aliyuncs.com",
+    "upload.captcha-open-southeast.aliyuncs.com",
+  ]) {
+    assert.ok(
+      (EMBEDDED_DNS_HOSTS as readonly string[]).includes(host),
+      `${host} must stay pinned`,
+    );
+  }
+  assert.equal(CAPTCHA_OPEN_WILDCARD_HOST, "*.captcha-open-southeast.aliyuncs.com");
+});
+
+test("installNodePinnedLookup pins exact and wildcard hosts and delegates the rest", async () => {
+  resetEmbeddedDnsCacheForTests();
+  installNodePinnedLookup(
+    new Map([
+      ["Chat.Qwen.AI.", ["1.2.3.4", "5.6.7.8"]],
+      ["*.captcha-open-southeast.aliyuncs.com", ["9.9.9.9"]],
+    ]),
+  );
+  const lookupAll = (host: string): Promise<unknown> =>
+    new Promise((resolve, reject) =>
+      dns.lookup(host, { all: true }, (error, addresses) =>
+        error ? reject(error) : resolve(addresses),
+      ),
+    );
+  const lookupOne = (host: string): Promise<unknown> =>
+    new Promise((resolve, reject) =>
+      dns.lookup(host, (error, address) => (error ? reject(error) : resolve(address))),
+    );
+  try {
+    assert.deepEqual(await lookupAll("chat.qwen.ai"), [
+      { address: "1.2.3.4", family: 4 },
+      { address: "5.6.7.8", family: 4 },
+    ]);
+    assert.equal(await lookupOne("chat.qwen.ai"), "1.2.3.4");
+    assert.equal(
+      await lookupOne("abc123.captcha-open-southeast.aliyuncs.com"),
+      "9.9.9.9",
+      "wildcard suffix match",
+    );
+    const local = await lookupOne("localhost");
+    assert.ok(
+      local === "127.0.0.1" || local === "::1",
+      `non-pinned hosts keep the system path, got ${String(local)}`,
+    );
+  } finally {
+    resetEmbeddedDnsCacheForTests();
+  }
 });

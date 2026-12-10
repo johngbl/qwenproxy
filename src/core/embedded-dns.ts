@@ -18,6 +18,22 @@
  * with results cached for 30 minutes. Any total failure degrades to the
  * system resolver (no rules).
  *
+ * The bench finishes early: a host resolves as soon as 3 providers agree on
+ * one answer set or 5 usable answers are in (hard cap 1.5s/host, all hosts
+ * in parallel), so a winner at 6ms is not held hostage by a straggler
+ * candidate timing out at 2.5s. Beyond the browser rules, the same IP map
+ * pins Node-side `dns.lookup` for the direct Qwen fetches (upload token,
+ * media chat creation, chat listing) that never enter the browser; TLS SNI
+ * still uses the URL hostname, so certificates validate normally.
+ *
+ * Pinned hosts cover the critical path seen in HAR captures: the SPA/API
+ * hosts, the AWSC/punish script CDNs (g/o/assets.alicdn.com), the umid
+ * beacon (ynuf.alipay.com), cf.aliyun.com, and the captcha service hosts
+ * (static-captcha-sgp, cloudauth-device, captcha-open-southeast — the last
+ * via a wildcard rule anchored on the upload host's ALB pool, since the
+ * hash-prefixed captcha hosts are per-app dynamically named). Pure
+ * telemetry beacons (aplus.qwen.ai, mmstat) are deliberately not pinned.
+ *
  * Filtering resolvers (ad/tracker blocking profiles) are deliberately NOT
  * candidates: a blocklist that sinkholes Aliyun telemetry/AWSC beacon
  * domains breaks device-fingerprint collection and raises the risk score —
@@ -39,7 +55,27 @@ const DNS_A = 1;
 const DNS_CNAME = 5;
 
 /** Hosts whose resolution the capture/completion flow critically depends on. */
-export const EMBEDDED_DNS_HOSTS = ["chat.qwen.ai", "auth.qwen.ai"] as const;
+export const EMBEDDED_DNS_HOSTS = [
+  "chat.qwen.ai",
+  "auth.qwen.ai",
+  "g.alicdn.com",
+  "o.alicdn.com",
+  "assets.alicdn.com",
+  "ynuf.alipay.com",
+  "cf.aliyun.com",
+  "static-captcha-sgp.aliyuncs.com",
+  "cloudauth-device-dualstack.ap-southeast-1.aliyuncs.com",
+  "upload.captcha-open-southeast.aliyuncs.com",
+] as const;
+
+/**
+ * Hash-prefixed per-app captcha hosts (`<hash>.captcha-open-southeast…` and
+ * `<hash>-verify.…`) all CNAME to the same ALB pool as the upload host, so a
+ * single wildcard rule anchored on that pool covers accounts whose hash
+ * this install has never seen.
+ */
+export const CAPTCHA_OPEN_WILDCARD_HOST = "*.captcha-open-southeast.aliyuncs.com";
+const CAPTCHA_OPEN_ANCHOR_HOST = "upload.captcha-open-southeast.aliyuncs.com";
 
 interface DohJsonCandidate {
   kind: "doh-json";
@@ -77,6 +113,12 @@ export const DEFAULT_DNS_CANDIDATES: readonly DnsCandidate[] = [
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const QUERY_TIMEOUT_MS = 2_500;
+/** Providers agreeing on one answer set finish the host without waiting. */
+const EARLY_CONSENSUS_VOTES = 3;
+/** Enough usable answers to judge consensus without draining every candidate. */
+export const EARLY_USABLE_ANSWERS = 5;
+/** Hard cap per host; all hosts resolve in parallel on top of this. */
+export const HOST_RESOLVE_DEADLINE_MS = 1_500;
 
 function normalizeName(name: string): string {
   return name.trim().replace(/\.$/, "").toLowerCase();
@@ -304,29 +346,116 @@ export function selectConsensusAnswer(
   return { winner, ips: [...winner.ips].sort() };
 }
 
+export type CandidateQueryFn = (
+  candidate: DnsCandidate,
+  host: string,
+) => Promise<DohAnswerRecord[]>;
+
+export interface HostResolution {
+  winnerName: string;
+  ms: number;
+  ips: string[];
+  records: DohAnswerRecord[];
+}
+
+/**
+ * Resolve one host against the candidate bench with an early exit: waiting
+ * for every candidate would let the slowest straggler (a hung DoH endpoint
+ * burning its full 2.5s timeout) dominate launch latency even when the
+ * winner answered in 6ms. The host finishes when 3 providers agree on an
+ * answer set, when enough usable answers are in to judge consensus, when
+ * every candidate settled, or at the deadline — whichever comes first.
+ * Late answers are ignored; their transports time out on their own.
+ */
+export async function resolveHostEarlyExit(
+  host: string,
+  candidates: readonly DnsCandidate[],
+  queryFn: CandidateQueryFn = queryCandidate,
+  options: {
+    deadlineMs?: number;
+    consensusVotes?: number;
+    usableTarget?: number;
+  } = {},
+): Promise<HostResolution | null> {
+  const deadlineMs = options.deadlineMs ?? HOST_RESOLVE_DEADLINE_MS;
+  const consensusVotes = options.consensusVotes ?? EARLY_CONSENSUS_VOTES;
+  const usableTarget = options.usableTarget ?? EARLY_USABLE_ANSWERS;
+  return new Promise<HostResolution | null>((resolve) => {
+    const results: CandidateAnswer[] = [];
+    let settled = 0;
+    let finished = false;
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      const selected = selectConsensusAnswer(results);
+      resolve(
+        selected
+          ? {
+              winnerName: selected.winner.candidate,
+              ms: selected.winner.ms,
+              ips: selected.ips,
+              records: selected.winner.records,
+            }
+          : null,
+      );
+    };
+    const maybeFinish = (): void => {
+      const usable = results.filter((r) => r.ips.length > 0);
+      if (usable.length >= usableTarget) {
+        finish();
+        return;
+      }
+      const votes = new Map<string, number>();
+      for (const result of usable) {
+        const key = [...result.ips].sort().join(",");
+        votes.set(key, (votes.get(key) ?? 0) + 1);
+      }
+      for (const count of votes.values()) {
+        if (count >= consensusVotes) {
+          finish();
+          return;
+        }
+      }
+      if (settled >= candidates.length) finish();
+    };
+    const timer = setTimeout(finish, deadlineMs);
+    if (candidates.length === 0) {
+      finish();
+      return;
+    }
+    for (const candidate of candidates) {
+      const started = Date.now();
+      queryFn(candidate, host)
+        .then((records) => {
+          results.push({
+            candidate: candidate.name,
+            ms: Date.now() - started,
+            ips: answerIps(records, host),
+            records,
+          } satisfies CandidateAnswer);
+        })
+        .catch(() => {
+          results.push({
+            candidate: candidate.name,
+            ms: Number.POSITIVE_INFINITY,
+            ips: [],
+            records: [],
+          } satisfies CandidateAnswer);
+        })
+        .finally(() => {
+          settled++;
+          maybeFinish();
+        });
+    }
+  });
+}
+
 async function resolveHost(
   host: string,
   candidates: readonly DnsCandidate[],
-): Promise<{ winnerName: string; ms: number; ips: string[]; records: DohAnswerRecord[] } | null> {
-  const raced = await Promise.all(
-    candidates.map(async (candidate) => {
-      const started = Date.now();
-      try {
-        const records = await queryCandidate(candidate, host);
-        return {
-          candidate: candidate.name,
-          ms: Date.now() - started,
-          ips: answerIps(records, host),
-          records,
-        } satisfies CandidateAnswer;
-      } catch {
-        return { candidate: candidate.name, ms: Number.POSITIVE_INFINITY, ips: [], records: [] } satisfies CandidateAnswer;
-      }
-    }),
-  );
-  const selected = selectConsensusAnswer(raced);
-  if (!selected) return null;
-  return { winnerName: selected.winner.candidate, ms: selected.winner.ms, ips: selected.ips, records: selected.winner.records };
+): Promise<HostResolution | null> {
+  return resolveHostEarlyExit(host, candidates);
 }
 
 function candidateList(): DnsCandidate[] {
@@ -339,21 +468,108 @@ function candidateList(): DnsCandidate[] {
   ];
 }
 
-async function resolveHostRules(): Promise<string> {
+interface ResolvedEmbeddedDns {
+  rules: string;
+  ipsByHost: Map<string, string[]>;
+}
+
+async function resolveEmbeddedDns(): Promise<ResolvedEmbeddedDns> {
   const candidates = candidateList();
   const answersByHost = new Map<string, DohAnswerRecord[]>();
+  const ipsByHost = new Map<string, string[]>();
   const winners: string[] = [];
-  for (const host of EMBEDDED_DNS_HOSTS) {
-    const resolved = await resolveHost(host, candidates);
+  // All hosts race in parallel: the per-host deadline bounds the whole
+  // bench, instead of every host queueing behind the previous one's cap.
+  const resolvedList = await Promise.all(
+    EMBEDDED_DNS_HOSTS.map(async (host) => ({
+      host,
+      resolved: await resolveHost(host, candidates),
+    })),
+  );
+  for (const { host, resolved } of resolvedList) {
     if (resolved && resolved.ips.length > 0) {
       answersByHost.set(host, resolved.records);
+      ipsByHost.set(host, resolved.ips);
       winners.push(`${host} via ${resolved.winnerName} (${resolved.ms}ms)`);
     }
   }
   if (winners.length > 0) {
     console.log(`🌐 [Playwright] Embedded DNS winners: ${winners.join(", ")}`);
   }
-  return buildHostResolverRules(answersByHost);
+  let rules = buildHostResolverRules(answersByHost);
+  const anchorIps = ipsByHost.get(CAPTCHA_OPEN_ANCHOR_HOST);
+  if (anchorIps && anchorIps.length > 0) {
+    rules = `${rules ? `${rules}, ` : ""}MAP ${CAPTCHA_OPEN_WILDCARD_HOST} ${anchorIps.join(",")}`;
+    ipsByHost.set(CAPTCHA_OPEN_WILDCARD_HOST, anchorIps);
+  }
+  return { rules, ipsByHost };
+}
+
+// ─── Node-side pinned lookup ─────────────────────────────────────────────────
+// Direct Node fetches to Qwen hosts (file-upload token, media chat creation,
+// chat listing) resolve through dns.lookup, not Chromium. Once the bench has
+// winners, pin those hostnames there too; every other lookup delegates to the
+// original implementation untouched. Verified live: fetch via a pinned IP
+// still validates the URL hostname certificate (SNI uses the hostname).
+
+const pinnedNodeIps = new Map<string, string[]>();
+let originalDnsLookup: typeof dns.lookup | null = null;
+
+function pinnedIpsFor(hostname: string): string[] | null {
+  const direct = pinnedNodeIps.get(hostname);
+  if (direct && direct.length > 0) return direct;
+  for (const [pattern, ips] of pinnedNodeIps) {
+    if (pattern.startsWith("*.") && hostname.endsWith(pattern.slice(1))) {
+      return ips;
+    }
+  }
+  return null;
+}
+
+/** Pin the given host->IPs map into `dns.lookup` (idempotent, opt-out aware). */
+export function installNodePinnedLookup(ipsByHost: ReadonlyMap<string, string[]>): void {
+  if (process.env.QPX_EMBEDDED_DNS === "false") return;
+  pinnedNodeIps.clear();
+  for (const [host, ips] of ipsByHost) {
+    if (ips.length > 0) pinnedNodeIps.set(normalizeName(host), [...ips]);
+  }
+  if (pinnedNodeIps.size === 0 || originalDnsLookup) return;
+  const original = dns.lookup.bind(dns);
+  originalDnsLookup = original;
+  const patched = ((
+    hostname: string,
+    options: unknown,
+    callback: unknown,
+  ): void => {
+    const cb = (typeof options === "function" ? options : callback) as (
+      error: unknown,
+      address?: unknown,
+      family?: number,
+    ) => void;
+    const opts = (typeof options === "function" ? {} : options) as
+      | { all?: boolean; family?: number }
+      | undefined;
+    const ips = pinnedIpsFor(normalizeName(String(hostname)));
+    // IPv6-only requests keep the system path: every pinned answer is IPv4.
+    if (!ips || opts?.family === 6) {
+      (original as (...args: unknown[]) => void)(hostname, options, callback);
+      return;
+    }
+    if (opts?.all) {
+      cb(null, ips.map((address) => ({ address, family: 4 })));
+    } else {
+      cb(null, ips[0], 4);
+    }
+  }) as unknown as typeof dns.lookup;
+  (dns as { lookup: typeof dns.lookup }).lookup = patched;
+}
+
+function uninstallNodePinnedLookupForTests(): void {
+  if (originalDnsLookup) {
+    (dns as { lookup: typeof dns.lookup }).lookup = originalDnsLookup;
+    originalDnsLookup = null;
+  }
+  pinnedNodeIps.clear();
 }
 
 /**
@@ -390,14 +606,53 @@ export function buildHostResolverRules(
 
 interface EmbeddedDnsCache {
   rules: string;
+  ipsByHost: Map<string, string[]>;
   resolvedAt: number;
-  inFlight: Promise<string> | null;
+  inFlight: Promise<ResolvedEmbeddedDns> | null;
 }
 
-let cache: EmbeddedDnsCache = { rules: "", resolvedAt: 0, inFlight: null };
+let cache: EmbeddedDnsCache = {
+  rules: "",
+  ipsByHost: new Map(),
+  resolvedAt: 0,
+  inFlight: null,
+};
 
 export function resetEmbeddedDnsCacheForTests(): void {
-  cache = { rules: "", resolvedAt: 0, inFlight: null };
+  cache = { rules: "", ipsByHost: new Map(), resolvedAt: 0, inFlight: null };
+  uninstallNodePinnedLookupForTests();
+}
+
+async function ensureResolved(): Promise<ResolvedEmbeddedDns> {
+  const now = Date.now();
+  if (cache.rules && now - cache.resolvedAt < CACHE_TTL_MS) {
+    return { rules: cache.rules, ipsByHost: cache.ipsByHost };
+  }
+  if (cache.inFlight) return cache.inFlight;
+  cache.inFlight = (async () => {
+    try {
+      const resolved = await resolveEmbeddedDns();
+      if (resolved.rules) {
+        cache = {
+          rules: resolved.rules,
+          ipsByHost: resolved.ipsByHost,
+          resolvedAt: Date.now(),
+          inFlight: null,
+        };
+        console.log(`🌐 [Playwright] Embedded DNS rules resolved: ${resolved.rules}`);
+        installNodePinnedLookup(resolved.ipsByHost);
+        return resolved;
+      }
+      // Empty result: don't cache the failure for the full TTL — retry next
+      // launch, but keep any stale rules if we had them.
+      cache.inFlight = null;
+      return { rules: cache.rules, ipsByHost: cache.ipsByHost };
+    } catch {
+      cache.inFlight = null;
+      return { rules: cache.rules, ipsByHost: cache.ipsByHost };
+    }
+  })();
+  return cache.inFlight;
 }
 
 /**
@@ -406,23 +661,15 @@ export function resetEmbeddedDnsCacheForTests(): void {
  */
 export async function getHostResolverRules(): Promise<string> {
   if (process.env.QPX_EMBEDDED_DNS === "false") return "";
-  const now = Date.now();
-  if (cache.rules && now - cache.resolvedAt < CACHE_TTL_MS) return cache.rules;
-  if (cache.inFlight) return cache.inFlight;
-  cache.inFlight = (async () => {
-    try {
-      const rules = await resolveHostRules();
-      if (rules) {
-        cache = { rules, resolvedAt: Date.now(), inFlight: null };
-        console.log(`🌐 [Playwright] Embedded DNS rules resolved via DoH: ${rules}`);
-        return rules;
-      }
-      cache.inFlight = null;
-      return cache.rules;
-    } catch {
-      cache.inFlight = null;
-      return cache.rules;
-    }
-  })();
-  return cache.inFlight;
+  return (await ensureResolved()).rules;
+}
+
+/**
+ * Winning IPs per pinned host (including the captcha wildcard anchor) from
+ * the same cached bench. Empty map when embedded DNS is disabled or every
+ * candidate failed — callers then use the system resolver as before.
+ */
+export async function getEmbeddedDnsIps(): Promise<Map<string, string[]>> {
+  if (process.env.QPX_EMBEDDED_DNS === "false") return new Map();
+  return (await ensureResolved()).ipsByHost;
 }
