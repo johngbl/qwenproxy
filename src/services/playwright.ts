@@ -81,6 +81,7 @@ import { subtlePageActivity } from "./human-behavior.ts";
 import { solveVisibleCaptcha } from "./captcha-solver.ts";
 import { qwenOrigin, qwenUrl } from "./qwen-url.ts";
 import { setWafContextResetListener, setWafIdentityStore, WAF_DEVICE_COOKIE_PATTERN } from "../core/waf-isolation.ts";
+import { getHostResolverRules } from "../core/embedded-dns.ts";
 import {
   getQwenBxVersion,
   getQwenWebVersion,
@@ -123,7 +124,7 @@ function resolveBrowserEngine(browserType: BrowserType): BrowserEngineConfig {
 export function buildChromiumLaunchArgs(viewport: {
   width: number;
   height: number;
-}): string[] {
+}, hostResolverRules?: string): string[] {
   const args = [
     "--disable-blink-features=AutomationControlled",
     "--disable-features=IsolateOrigins,site-per-process,TranslateUI,Translate,OptimizationHints,MediaRouter",
@@ -149,6 +150,13 @@ export function buildChromiumLaunchArgs(viewport: {
     "--disable-gpu-shader-disk-cache",
   ];
 
+  // Pin critical Qwen hosts to DoH-resolved IPs so a broken/slow system
+  // resolver on the user's machine cannot stall page loads (see
+  // core/embedded-dns.ts). Empty rules = system DNS, unchanged behaviour.
+  if (hostResolverRules) {
+    args.push(`--host-resolver-rules=${hostResolverRules}`);
+  }
+
   if (config.playwright.lowMemoryFlags) {
     const heapMb = config.playwright.jsHeapMb;
     args.push(
@@ -162,6 +170,18 @@ export function buildChromiumLaunchArgs(viewport: {
   }
 
   return args;
+}
+
+/**
+ * Launch args with embedded-DNS host rules resolved (cached 30m, graceful
+ * fallback to system DNS). Every browser launch site goes through here so
+ * the rules are consistent no matter which entry point starts the browser.
+ */
+async function buildLaunchArgsWithDns(viewport: {
+  width: number;
+  height: number;
+}): Promise<string[]> {
+  return buildChromiumLaunchArgs(viewport, await getHostResolverRules());
 }
 
 // Per-account mutexes for browser access. maxHoldMs = 60s: a page operation
@@ -476,7 +496,7 @@ export async function getOrLaunchSharedBrowser(
   sharedBrowserPromise = (async () => {
     const { engine, channel } = resolveBrowserEngine(browserType);
     const defaultViewport = { width: 1280, height: 800 };
-    const launchArgs = buildChromiumLaunchArgs(defaultViewport);
+    const launchArgs = await buildLaunchArgsWithDns(defaultViewport);
 
     console.log(
       `🌐 [Playwright] Launching single shared ${browserType} browser...`,
@@ -1717,7 +1737,7 @@ export async function initPlaywrightForAccount(
         "sec-ch-ua-platform": '"Windows"',
       },
       ignoreDefaultArgs: ["--enable-automation", "--enable-blink-features"],
-      args: buildChromiumLaunchArgs(fingerprint.viewport),
+      args: await buildLaunchArgsWithDns(fingerprint.viewport),
     };
 
     let acctContext: BrowserContext;
@@ -2118,7 +2138,7 @@ export async function validateAccountLogin(
         "sec-ch-ua-platform": '"Windows"',
       },
       ignoreDefaultArgs: ["--enable-automation", "--enable-blink-features"],
-      args: buildChromiumLaunchArgs(fingerprint.viewport),
+      args: await buildLaunchArgsWithDns(fingerprint.viewport),
     };
 
     let acctContext: BrowserContext;
@@ -2308,7 +2328,7 @@ export async function startEmailOtpLogin(
       "sec-ch-ua-platform": '"Windows"',
     },
     ignoreDefaultArgs: ["--enable-automation", "--enable-blink-features"],
-    args: buildChromiumLaunchArgs(fingerprint.viewport),
+    args: await buildLaunchArgsWithDns(fingerprint.viewport),
   };
 
   let acctContext: BrowserContext;
