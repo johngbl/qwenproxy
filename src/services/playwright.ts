@@ -3793,6 +3793,13 @@ export async function captureQwenHeaders(
       let graceWatcherBusy = false;
       let chatsNewDiagnosis = "";
       let chatsNewObserverRegistered = false;
+      // Per-attempt failure classification for the final capture error: the
+      // bare grace-timeout message used to leave every blind spot (dead
+      // session, inert send button, unresolved challenge, unhydrated SPA)
+      // indistinguishable in remote logs.
+      let chatsNewSeenThisAttempt = false;
+      let challengeSeenDuringGrace = false;
+      let lastFailureHint = "";
 
       cleanupRoute = async () => {
         if (chatsNewObserverRegistered) {
@@ -3830,6 +3837,7 @@ export async function captureQwenHeaders(
               ? response.url()
               : String(response?.url ?? "");
           if (!url.includes("/api/v2/chats/new")) return;
+          chatsNewSeenThisAttempt = true;
           const status = typeof response?.status === "function" ? response.status() : 0;
           let contentType = "";
           try {
@@ -3903,9 +3911,10 @@ export async function captureQwenHeaders(
      */
     const captureFailure = (fallback: Error) => {
       const base = sawIncompleteHeaders ? incompleteHeadersError() : fallback;
-      return chatsNewDiagnosis
-        ? new Error(`${base.message} (${chatsNewDiagnosis} blocked the send)`)
-        : base;
+      if (chatsNewDiagnosis) {
+        return new Error(`${base.message} (${chatsNewDiagnosis} blocked the send)`);
+      }
+      return lastFailureHint ? new Error(`${base.message} (${lastFailureHint})`) : base;
     };
 
     const armOverallDeadline = () => {
@@ -3936,6 +3945,7 @@ export async function captureQwenHeaders(
       graceWatcherBusy = true;
       try {
         if (!(await hasVisibleChallengeMarkers(page))) return;
+        challengeSeenDuringGrace = true;
         const startedAt = Date.now();
         await clearVisibleChallenge(page);
         if (settled || headersCaptured) return;
@@ -3971,8 +3981,22 @@ export async function captureQwenHeaders(
             graceWatcher = undefined;
           }
           graceTimeoutCount++;
+          if (challengeSeenDuringGrace && !chatsNewSeenThisAttempt) {
+            lastFailureHint =
+              "challenge visible during grace window and no chats/new followed";
+          } else if (!chatsNewSeenThisAttempt) {
+            lastFailureHint =
+              "send produced no chats/new request (click not registered or page not hydrated)";
+            // No network trace of the send at all: the page state is stuck,
+            // so reload on the NEXT attempt instead of preserving a warm SDK
+            // that never fired (the attempt>=3 reload rule was too slow).
+            lastAttemptInputMissing = true;
+          } else {
+            lastFailureHint =
+              "chats/new fired but no completion request followed";
+          }
           console.warn(
-            `⏱️  [Playwright] Header capture produced no completion request for ${accountId} (attempt ${graceTimeoutCount})`,
+            `⏱️  [Playwright] Header capture produced no completion request for ${accountId} (attempt ${graceTimeoutCount}): ${lastFailureHint}`,
           );
           // The page is likely blocked by WAF/captcha or in a broken state.
           // Instead of settling immediately, trigger a retry with a page
@@ -4137,6 +4161,8 @@ export async function captureQwenHeaders(
     /** Type the probe message and send it, then wait out the grace window. */
     const triggerSend = async (attempt: number) => {
       if (settled || page.isClosed()) return;
+      chatsNewSeenThisAttempt = false;
+      challengeSeenDuringGrace = false;
       // Pause the header-capture timeout while actively clearing a visible captcha
       // so the overall timer does not close/reset the page mid-drag.
       if (timeout) {
@@ -4259,6 +4285,7 @@ export async function captureQwenHeaders(
         console.warn(
           `⏱️  [Playwright] Chat input never appeared for ${accountId} (attempt ${attempt}); reloading`,
         );
+        lastFailureHint = "chat input never appeared";
         lastAttemptInputMissing = true;
         retriggerRequested = true;
         wakeTrigger();
@@ -4320,6 +4347,7 @@ export async function captureQwenHeaders(
         console.warn(
           `⏱️  [Playwright] Chat input interaction failed for ${accountId} (attempt ${attempt}); reloading`,
         );
+        lastFailureHint = "chat input interaction failed (detached mid-typing)";
         lastAttemptInputMissing = true;
         retriggerRequested = true;
         wakeTrigger();
@@ -4327,16 +4355,24 @@ export async function captureQwenHeaders(
       }
       if (settled || page.isClosed()) return;
 
-      // Wait up to 3s for React to enable the send button after typing
-      try {
-        await page.waitForFunction(() => {
-          const btn = document.querySelector(
-            ".message-input-right-button-send .send-button, .message-input-right-button-send button, .chat-prompt-send-button, button.send-button, button[aria-label*='Send' i], button[aria-label*='Enviar' i], .send-button-container button"
-          ) as HTMLButtonElement | null;
-          return btn && !btn.disabled && !btn.classList.contains("disabled") && btn.getAttribute("aria-disabled") !== "true";
-        }, { timeout: 3000 });
-      } catch {
-        await sleep(500);
+      // Wait up to 3s for React to enable the send button after typing.
+      // Only a genuine wait timeout counts as "never enabled" — a missing
+      // waitForFunction (thin page doubles) keeps the legacy Enter fallback.
+      let sendButtonEnabled = true;
+      if (typeof page.waitForFunction === "function") {
+        try {
+          await page.waitForFunction(() => {
+            const btn = document.querySelector(
+              ".message-input-right-button-send .send-button, .message-input-right-button-send button, .chat-prompt-send-button, button.send-button, button[aria-label*='Send' i], button[aria-label*='Enviar' i], .send-button-container button"
+            ) as HTMLButtonElement | null;
+            return btn && !btn.disabled && !btn.classList.contains("disabled") && btn.getAttribute("aria-disabled") !== "true";
+          }, { timeout: 3000 });
+        } catch (error) {
+          sendButtonEnabled = !String(
+            error instanceof Error ? error.message : error ?? "",
+          ).includes("Timeout");
+          await sleep(500);
+        }
       }
       if (settled || page.isClosed()) return;
 
@@ -4380,6 +4416,21 @@ export async function captureQwenHeaders(
         } catch {
           // Try the next selector.
         }
+      }
+
+      if (!clicked && !sendButtonEnabled && !settled && !page.isClosed()) {
+        // The composer never accepted the typed text (React state did not
+        // register the fill, or an overlay keeps the button disabled).
+        // Pressing Enter would only insert a newline into a dead composer;
+        // reload instead and classify the failure for the final error.
+        console.warn(
+          `⏱️  [Playwright] Send button never enabled for ${accountId} (attempt ${attempt}); reloading`,
+        );
+        lastFailureHint = "send button never enabled after typing";
+        lastAttemptInputMissing = true;
+        retriggerRequested = true;
+        wakeTrigger();
+        return;
       }
 
       if (!clicked && !settled && !page.isClosed()) {
