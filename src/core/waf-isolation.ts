@@ -7,15 +7,20 @@
  * flagged, and the challenge re-propagates immediately. The contingency here:
  *  - escalates the quarantine window per consecutive hard block (×2, capped),
  *  - rotates the account's fingerprint seed (fresh device identity),
- *  - closes the account's Playwright context so the next use re-initializes
- *    with the rotated profile (cookies/storage persist in the profile dir).
+ *  - closes the account's Playwright context after purging the anti-bot cookies
+ *    the WAF issued to the previous identity, so the next use re-initializes as
+ *    a genuinely new device (auth cookies are preserved).
  *
  * Strictly per-account: a block on one account never touches another's state.
  */
 import { config } from "./config.ts";
 import { logger } from "./logger.ts";
 import { markAccountRateLimited } from "./account-manager.ts";
-import { rotateFingerprintSeed } from "../services/fingerprint.ts";
+import {
+  getFingerprintRotation,
+  rotateFingerprintSeed,
+  setFingerprintRotation,
+} from "../services/fingerprint.ts";
 
 const ESCALATION_FACTOR = 2;
 const MAX_CONSECUTIVE_FOR_ESCALATION = 4;
@@ -35,6 +40,53 @@ export interface WafBlockResult {
 
 type ContextResetListener = (accountId: string) => void | Promise<void>;
 let contextResetListener: ContextResetListener | null = null;
+
+/**
+ * Cookie names the WAF issues to a *device* identity (punish pass, uab/device
+ * tracking), as opposed to cookies that belong to the logged-in *account*.
+ * When the fingerprint seed rotates, the browser profile still carries the old
+ * device's cookies, so the rotated context presents as the flagged device and
+ * the challenge re-fires immediately. Auth cookies (`token`, `refresh_token`,
+ * session ids) deliberately do not match: the recapture must stay authenticated.
+ */
+export const WAF_DEVICE_COOKIE_PATTERN =
+  /^(x5sec|x5sectag|_____tmd_____|bx[-_]|_uab_|tfstk|isg$|cna$|lsp$|ssxmod_itna)/i;
+
+/**
+ * Persistence half of the contingency. A rotation is worthless if the process
+ * then restores the anti-bot headers minted under the old identity, or loses
+ * the salt on restart. Wired by the Playwright layer so this module stays
+ * unit-testable without a database.
+ */
+export interface WafIdentityStore {
+  invalidateAntiBotHeaders(accountId: string): void | Promise<void>;
+  saveFingerprintRotation(accountId: string, salt: number): void | Promise<void>;
+  listFingerprintRotations():
+    | Array<{ accountId: string; salt: number }>
+    | Promise<Array<{ accountId: string; salt: number }>>;
+}
+
+let identityStore: WafIdentityStore | null = null;
+
+export function setWafIdentityStore(store: WafIdentityStore | null): void {
+  identityStore = store;
+}
+
+/**
+ * Re-apply every persisted rotation. Call once during bootstrap, before any
+ * account context is created, or the first init uses the flagged identity.
+ */
+export async function hydrateFingerprintRotations(): Promise<number> {
+  if (!identityStore) return 0;
+  let restored = 0;
+  const rows = await identityStore.listFingerprintRotations();
+  for (const { accountId, salt } of rows) {
+    if (!accountId || !Number.isFinite(salt) || salt <= 0) continue;
+    setFingerprintRotation(accountId, salt);
+    restored++;
+  }
+  return restored;
+}
 
 /**
  * Register the hook that physically resets an account's browser context after
@@ -80,9 +132,34 @@ export function recordWafHardBlock(accountId: string): WafBlockResult {
   }
 
   rotateFingerprintSeed(accountId);
+  const salt = getFingerprintRotation(accountId);
   logger.warn(
     `[WafIsolation] Hard WAF block on ${accountId}: fingerprint rotated (streak ${state.consecutiveHardBlocks}), quarantined ${Math.round(cooldownMs / 1000)}s`,
   );
+
+  if (identityStore) {
+    // A stale bx-ua from the pre-rotation context is worse than no header at
+    // all: the WAF sees a device mismatch and blocks instantly. Drop the cached
+    // anti-bot pair and let the next init capture a fresh one.
+    void Promise.resolve(identityStore.invalidateAntiBotHeaders(accountId)).catch(
+      (error: unknown) => {
+        logger.warn(
+          `[WafIsolation] Anti-bot header invalidation failed for ${accountId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      },
+    );
+    void Promise.resolve(identityStore.saveFingerprintRotation(accountId, salt)).catch(
+      (error: unknown) => {
+        logger.warn(
+          `[WafIsolation] Fingerprint salt persist failed for ${accountId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      },
+    );
+  }
 
   if (contextResetListener) {
     // Best-effort: the next use re-initializes the context with the rotated

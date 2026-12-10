@@ -80,7 +80,7 @@ import {
 import { subtlePageActivity } from "./human-behavior.ts";
 import { solveVisibleCaptcha } from "./captcha-solver.ts";
 import { qwenOrigin, qwenUrl } from "./qwen-url.ts";
-import { setWafContextResetListener } from "../core/waf-isolation.ts";
+import { setWafContextResetListener, setWafIdentityStore, WAF_DEVICE_COOKIE_PATTERN } from "../core/waf-isolation.ts";
 import {
   getQwenBxVersion,
   getQwenWebVersion,
@@ -1452,34 +1452,13 @@ export async function getBasicHeaders(accountId: string): Promise<{
       return { cookie, userAgent, bxV, bxUa, bxUmidtoken, ...clientHints };
     }
 
-    // Extended fast path: headers are stale but auth token is still valid.
-    // Check if we can skip full recapture by verifying cookie validity.
-    // This avoids expensive browser interaction when the 30-day token is fresh.
-    if (hadUsableHeaders && headersAge > HEADER_CACHE_TTL) {
-      // A single CDP cookies() snapshot feeds both validity checks and the
-      // cookie string (previously 3 round-trips: 2 validators + lightweight
-      // refresh).
-      const cookieSnapshot = await getCookieSnapshot(accountId);
-      if (
-        cookieSnapshot &&
-        isAuthTokenValidFrom(cookieSnapshot)
-      ) {
-        // Token is still valid - just refresh cookies, keep cached headers
-        const cookie = cookieSnapshot
-          .map((c) => `${c.name}=${c.value}`)
-          .join("; ");
-        cookieCaches.set(accountId, { cookie, timestamp: Date.now() });
-        const bxUa = cache.headers["bx-ua"];
-        const bxUmidtoken = cache.headers["bx-umidtoken"];
-        const bxV = cache.headers["bx-v"] || getQwenBxVersion();
-        cache.lastRefresh = Date.now();
-        markAccountHeadersReady(accountId);
-        console.log(
-          `🔄 [Playwright] Skipped header recapture for ${accountId} (token still valid, age: ${Math.round(headersAge / 60000)} min)`,
-        );
-        return { cookie, userAgent, bxV, bxUa, bxUmidtoken, ...clientHints };
-      }
-    }
+    // No extended fast path past HEADER_CACHE_TTL. The previous behaviour kept
+    // the cached bx-ua whenever the 30-day auth token was still valid and reset
+    // lastRefresh, which laundered an arbitrarily old anti-bot banner forever:
+    // every call pushed the age back to zero without recapturing. A valid auth
+    // token says nothing about banner freshness, so past the TTL we fall
+    // through to refreshHeadersInternal below (which retains the previous
+    // cache only if the recapture itself fails).
 
     // Refresh headers if stale. A valid cached set remains usable when a
     // browser recapture transiently fails; a cold/partial cache must fail.
@@ -5337,19 +5316,57 @@ export async function closePlaywrightForAccount(
   }
 }
 
-// WAF hard-block contingency: after the fingerprint seed rotates, close this
-// account's context so the next use re-initializes with the fresh device
-// identity (cookies/storage persist in the profile dir). Fire-and-forget — the
-// quarantine is already applied; a failed close must not abort it.
-setWafContextResetListener((accountId: string) => {
-  if (!accountPages.has(accountId)) return;
-  void closePlaywrightForAccount(accountId).catch((error: unknown) => {
+// WAF hard-block contingency: after the fingerprint seed rotates, drop the
+// anti-bot cookies the WAF issued to the old device and close the context so the
+// next use re-initializes clean. Without the cookie purge the profile directory
+// hands the new identity the old device's punish state — a rotation that the
+// WAF cannot see. Auth cookies (`token`, `refresh_token`, session ids) are
+// deliberately preserved: the capture must stay authenticated.
+setWafContextResetListener(async (accountId: string) => {
+  const resetContext = accountContexts.get(accountId);
+  const hasPage = accountPages.has(accountId);
+  if (!resetContext && !hasPage) return;
+  try {
+    if (resetContext) {
+      // Playwright types clearCookies() as void even though the CDP call
+      // resolves with the number of cookies removed; the count is only used for
+      // the log line, so an unknown value is fine.
+      const removed = (await resetContext.clearCookies({
+        name: WAF_DEVICE_COOKIE_PATTERN,
+      })) as unknown as number | undefined;
+      if (typeof removed === "number" && removed > 0) {
+        console.warn(
+          `[Playwright] WAF reset cleared ${removed} device cookie(s) for ${accountId}`,
+        );
+      }
+    }
+    if (hasPage) await closePlaywrightForAccount(accountId);
+  } catch (error: unknown) {
     console.warn(
       `[Playwright] WAF context reset failed for ${accountId}: ${
         error instanceof Error ? error.message : String(error)
       }`,
     );
-  });
+  }
+});
+
+// Banner/device pairs minted under the old fingerprint are rejected outright,
+// and a lost rotation salt resurrects the flagged identity after a restart.
+setWafIdentityStore({
+  async invalidateAntiBotHeaders(accountId: string) {
+    const { clearAuthSessionAntiBotHeaders } = await import("../core/database.ts");
+    clearAuthSessionAntiBotHeaders(accountId);
+    headerCaches.delete(accountId);
+    unmarkAccountHeadersReady(accountId);
+  },
+  async saveFingerprintRotation(accountId: string, salt: number) {
+    const { saveFingerprintRotation } = await import("../core/database.ts");
+    saveFingerprintRotation(accountId, salt);
+  },
+  async listFingerprintRotations() {
+    const { listFingerprintRotations } = await import("../core/database.ts");
+    return listFingerprintRotations();
+  },
 });
 
 export async function closeAllPlaywright(): Promise<void> {

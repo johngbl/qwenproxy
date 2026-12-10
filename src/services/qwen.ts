@@ -92,6 +92,268 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const BROWSER_STREAM_BINDING = "__qwenProxyStreamEvent";
 const BROWSER_ABORTERS_KEY = "__qwenProxyAborters";
+/**
+ * In-page gate installed before every browser operation. `baxiaCommon.js` hooks
+ * `window.fetch` and mints `bx-ua`/`bx-umidtoken` for WAF-scoped URLs — but only
+ * when the caller did NOT supply `bx-ua` (`isAppend()` short-circuits
+ * `addNCParamToRequest`). Forwarding our captured pair therefore suppresses the
+ * live-generation path and replays a banner minted on an older page load.
+ *
+ * The gate drops the captured pair when AWSC will inject its own, and keeps it
+ * when AWSC cannot: not ready, paramsType excludes "uab", appendTo is not
+ * "header", or the URL is outside the site's `checkApiPath` predicate. Getting
+ * this wrong in the other direction is worse than replaying — a request with no
+ * banner at all is what `preRequest` fires after its awscTimeout expires.
+ */
+const ANTI_BOT_GATE_KEY = "__qwenProxyAntiBotGate";
+export const ANTI_BOT_GATE_SOURCE = `(function () {
+  var g = globalThis;
+  if (typeof g["${ANTI_BOT_GATE_KEY}"] === "function") return true;
+  g["${ANTI_BOT_GATE_KEY}"] = function (url, headers) {
+    var unchanged = { headers: headers, source: "captured", covered: false, moduleReady: false, reason: "no-store" };
+    try {
+      var baxia = g.__baxia__ || {};
+      if (!baxia.options && !baxia.getFYModule && !baxia.postFYModule) return unchanged;
+      var opts = baxia.options || {};
+      var cap = opts.checkApiPath;
+      var covered = false;
+      if (typeof cap === "function") {
+        covered = !!cap(url);
+      } else if (Array.isArray(cap)) {
+        for (var i = 0; i < cap.length; i++) {
+          try { if (cap[i](url)) { covered = true; break; } } catch (e) {}
+        }
+      }
+      var moduleReady = !!(baxia.getFYModule || baxia.postFYModule);
+      // Presence is not readiness: awsc.js installs getFYToken early and it
+      // returns "defaultFY1_..."/"default_not_loaded" until init completes.
+      // Probing it is the only signal that matches what the WAF would receive;
+      // our probe value is discarded and AWSC regenerates for the real request.
+      var liveBanner = "";
+      try {
+        var post = baxia.postFYModule;
+        if (post && typeof post.getFYToken === "function") {
+          liveBanner = String(post.getFYToken(url) || "");
+        }
+      } catch (e) {}
+      var bannerLive = liveBanner.length > 8 && liveBanner.lastIndexOf("default", 0) !== 0;
+      var paramsType = opts.paramsType;
+      var appendsUa = !paramsType ||
+        (Array.isArray(paramsType)
+          ? paramsType.indexOf("uab") > -1
+          : String(paramsType).indexOf("uab") > -1);
+      var appendToHeader = !opts.appendTo || opts.appendTo === "header";
+      unchanged.covered = covered;
+      unchanged.moduleReady = moduleReady;
+      unchanged.bannerLive = bannerLive;
+      unchanged.reason = !covered ? "not-covered"
+        : !moduleReady ? "no-module"
+        : !bannerLive ? "banner-not-live"
+        : !appendsUa ? "paramsType"
+        : !appendToHeader ? "appendTo"
+        : "ok";
+      if (unchanged.reason !== "ok") return unchanged;
+      var next = {};
+      for (var key in headers) {
+        if (!Object.prototype.hasOwnProperty.call(headers, key)) continue;
+        var lower = String(key).toLowerCase();
+        if (lower === "bx-ua" || lower === "bx-umidtoken") continue;
+        next[key] = headers[key];
+      }
+      return { headers: next, source: "awsc", covered: true, moduleReady: true, bannerLive: true, reason: "ok" };
+    } catch (e) {
+      return unchanged;
+    }
+  };
+  return true;
+})()`;
+
+async function installAntiBotGate(page: Page): Promise<void> {
+  if (!config.qwen.letAwscMintUa) return;
+  // The gate must live in the MAIN world next to `window.__baxia__`. Playwright's
+  // `page.evaluate` runs in an isolated utility world (verified live: a marker
+  // planted via addScriptTag is invisible to evaluate but visible over CDP), and
+  // evaluating there finds an empty store forever — the gate then always falls
+  // back to the captured pair, which is exactly the replay we are removing.
+  const main = await evaluateInMainWorld(page, ANTI_BOT_GATE_SOURCE);
+  if (main.ok) return;
+  try {
+    await page.evaluate(ANTI_BOT_GATE_SOURCE);
+  } catch {
+    // Page may be navigating; the fetch path falls back to the captured pair.
+  }
+}
+
+// ─── Main-world evaluation (CDP) ────────────────────────────────────────────
+// `baxiaCommon.js` hooks `window.fetch` in the main world. A completion fetch
+// issued via `page.evaluate` runs in Playwright's isolated world and bypasses
+// that hook entirely — which is why the proxy had to replay a captured bx-ua.
+// CDP `Runtime.evaluate` without a contextId targets the frame's main world,
+// where the hook (and the exposed stream binding) are live. Sessions are
+// cached per page; any failure degrades to the isolated-world evaluate path.
+
+type MainWorldSession = {
+  send(method: string, params?: Record<string, unknown>): Promise<any>;
+};
+
+const mainWorldSessions = new WeakMap<object, Promise<MainWorldSession | null>>();
+
+async function getMainWorldSession(page: Page): Promise<MainWorldSession | null> {
+  const key = page as unknown as object;
+  const existing = mainWorldSessions.get(key);
+  if (existing) return existing;
+  const created = (async (): Promise<MainWorldSession | null> => {
+    try {
+      const context = page.context();
+      const newCDPSession = (context as any)?.newCDPSession;
+      if (typeof newCDPSession !== "function") return null;
+      return (await newCDPSession.call(context, page)) as MainWorldSession;
+    } catch {
+      return null;
+    }
+  })();
+  mainWorldSessions.set(key, created);
+  return created;
+}
+
+async function evaluateInMainWorld(
+  page: Page,
+  expression: string,
+): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  const session = await getMainWorldSession(page);
+  if (!session) return { ok: false, error: "no-cdp-session" };
+  try {
+    const result = await session.send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (result?.exceptionDetails) {
+      const description =
+        result.exceptionDetails.exception?.description ??
+        result.exceptionDetails.text ??
+        "main-world evaluation failed";
+      return { ok: false, error: String(description).slice(0, 300) };
+    }
+    return { ok: true, value: result?.result?.value };
+  } catch (error) {
+    mainWorldSessions.delete(page as unknown as object);
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * In-page stream body as a source string so the identical code can run in the
+ * main world (CDP, where AWSC mints) or the isolated world (page.evaluate
+ * fallback, captured pair). The function starts the fetch fire-and-forget and
+ * returns true immediately; chunks flow back through the exposed binding.
+ */
+export const BROWSER_STREAM_SOURCE = `function (P) {
+  var url = P.url, method = P.method, headers = P.headers, body = P.body;
+  var referrer = P.referrer, requestId = P.requestId;
+  var bindingName = P.bindingName, abortersKey = P.abortersKey;
+  var flushBytes = P.flushBytes, flushMs = P.flushMs, timeoutMs = P.timeoutMs;
+  var globalObject = globalThis;
+  var notify = globalObject[bindingName];
+  if (typeof notify !== "function") {
+    throw new Error("Qwen browser stream binding is unavailable");
+  }
+  var aborters = globalObject[abortersKey];
+  if (!aborters) {
+    aborters = new Map();
+    globalObject[abortersKey] = aborters;
+  }
+  var abortController = new AbortController();
+  aborters.set(requestId, abortController);
+  var timeoutId = setTimeout(function () { abortController.abort(); }, timeoutMs);
+
+  var outgoingHeaders = headers;
+  var antiBotSource = "captured";
+  var antiBotReason = "gate-missing";
+  try {
+    var gate = globalThis.__qwenProxyAntiBotGate;
+    if (typeof gate === "function") {
+      var resolved = gate(url, headers);
+      outgoingHeaders = resolved.headers || headers;
+      antiBotSource = resolved.source || "captured";
+      antiBotReason = resolved.reason || "unknown";
+    }
+  } catch (e) {
+    outgoingHeaders = headers;
+    antiBotReason = "gate-threw";
+  }
+
+  void (async function () {
+    try {
+      var init = {
+        method: method,
+        credentials: "include",
+        headers: outgoingHeaders,
+        body: body,
+        signal: abortController.signal,
+      };
+      if (referrer) init.referrer = referrer;
+      var response = await fetch(url, init);
+      clearTimeout(timeoutId);
+
+      await notify(requestId, {
+        type: "headers",
+        status: response.status,
+        contentType: response.headers.get("content-type") || "",
+        antiBot: antiBotSource,
+        antiBotReason: antiBotReason,
+      });
+
+      if (!response.body) {
+        await notify(requestId, { type: "done" });
+        return;
+      }
+
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder();
+      var buffered = "";
+      var lastFlushAt = Date.now();
+      var firstChunkSent = false;
+
+      while (true) {
+        var read = await reader.read();
+        if (read.done) break;
+        if (!read.value) continue;
+        buffered += decoder.decode(read.value, { stream: true });
+        if (!firstChunkSent || buffered.length >= flushBytes || Date.now() - lastFlushAt >= flushMs) {
+          var data = buffered;
+          buffered = "";
+          firstChunkSent = true;
+          lastFlushAt = Date.now();
+          await notify(requestId, { type: "chunk", data: data });
+        }
+      }
+
+      buffered += decoder.decode();
+      if (buffered) {
+        await notify(requestId, { type: "chunk", data: buffered });
+      }
+      await notify(requestId, { type: "done" });
+    } catch (error) {
+      clearTimeout(timeoutId);
+      try {
+        await notify(requestId, {
+          type: "error",
+          message: error && error.message ? error.message : String(error),
+          errorName: error && error.name ? error.name : undefined,
+        });
+      } catch (e2) {}
+    } finally {
+      if (aborters) aborters.delete(requestId);
+    }
+  })();
+
+  return true;
+}`;
+
 // Steady-state bridge batching. The first chunk always flushes immediately
 // (see the !firstChunkSent bypass in the in-page reader), so these only govern
 // mid-stream latency: 4KB/25ms held tokens behind a buffer the client writer
@@ -110,11 +372,17 @@ type BrowserStreamEvent = {
   data?: string;
   message?: string;
   errorName?: string;
+  /** Which anti-bot source produced the request: "awsc" (live) or "captured". */
+  antiBot?: string;
+  /** Why the gate kept the captured pair (covered/bannerLive/... diagnostics). */
+  antiBotReason?: string;
 };
 
 interface BrowserStreamMetadata {
   status: number;
   contentType: string;
+  antiBot?: string;
+  antiBotReason?: string;
 }
 
 interface BrowserStreamState {
@@ -214,6 +482,8 @@ function handleBrowserStreamEvent(
     state.metadata = {
       status: event.status ?? 0,
       contentType: event.contentType ?? "",
+      ...(event.antiBot ? { antiBot: event.antiBot } : {}),
+      ...(event.antiBotReason ? { antiBotReason: event.antiBotReason } : {}),
     };
   } else if (event.type === "chunk" && typeof event.data === "string") {
     if (event.data.length > 0) {
@@ -233,6 +503,9 @@ function handleBrowserStreamEvent(
 }
 
 async function ensureBrowserStreamBinding(page: Page): Promise<void> {
+  // Install the anti-bot gate before anything can fetch from this page; a
+  // completion issued without it replays the cached banner.
+  await installAntiBotGate(page);
   const context = page.context();
   if (!browserStreamBindingContexts.has(context)) {
     await registerBrowserContextStreamBinding(context);
@@ -1344,6 +1617,13 @@ async function cancelQwenBrowserStream(
 
   try {
     await withQwenBrowserPage(accountId, async (page) => {
+      // The stream may have started in the main world (CDP) or the isolated
+      // world (fallback); aborters live in whichever realm started it, so abort
+      // in both. Each is a no-op in the realm that never started it.
+      await evaluateInMainWorld(
+        page,
+        `(window[${JSON.stringify(BROWSER_ABORTERS_KEY)}]?.get(${JSON.stringify(requestId)})?.abort())`,
+      );
       await page.evaluate(
         ({ abortersKey, requestId }: {
           abortersKey: string;
@@ -1522,145 +1802,32 @@ async function createQwenBrowserResponse(
             },
           );
         }
-        return page.evaluate(
-          ({
-            url,
-            method,
-            headers,
-            body,
-            referrer,
-            requestId,
-            bindingName,
-            abortersKey,
-            flushBytes,
-            flushMs,
-            timeoutMs,
-          }: {
-            url: string;
-            method: "POST";
-            headers: Record<string, string>;
-            body: string;
-            referrer?: string;
-            requestId: string;
-            bindingName: string;
-            abortersKey: string;
-            flushBytes: number;
-            flushMs: number;
-            timeoutMs: number;
-          }) => {
-            const globalObject = globalThis as unknown as Record<string, unknown>;
-            const notify = globalObject[bindingName] as (
-              (id: string, event: BrowserStreamEvent) => Promise<void>
-            );
-            if (typeof notify !== "function") {
-              throw new Error("Qwen browser stream binding is unavailable");
-            }
-
-            let aborters = globalObject[abortersKey] as
-              | Map<string, AbortController>
-              | undefined;
-            if (!aborters) {
-              aborters = new Map<string, AbortController>();
-              globalObject[abortersKey] = aborters;
-            }
-            const abortController = new AbortController();
-            aborters.set(requestId, abortController);
-            const timeoutId = setTimeout(
-              () => abortController.abort(),
-              timeoutMs,
-            );
-
-            void (async () => {
-              try {
-                const response = await fetch(url, {
-                  method,
-                  credentials: "include",
-                  headers,
-                  body,
-                  signal: abortController.signal,
-                  ...(referrer ? { referrer } : {}),
-                });
-                clearTimeout(timeoutId);
-
-                await notify(requestId, {
-                  type: "headers",
-                  status: response.status,
-                  contentType: response.headers.get("content-type") || "",
-                });
-
-                if (!response.body) {
-                  await notify(requestId, { type: "done" });
-                  return;
-                }
-
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-                let buffered = "";
-                let lastFlushAt = Date.now();
-                let firstChunkSent = false;
-
-                while (true) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (!value) continue;
-
-                  buffered += decoder.decode(value, { stream: true });
-                  if (
-                    !firstChunkSent ||
-                    buffered.length >= flushBytes ||
-                    Date.now() - lastFlushAt >= flushMs
-                  ) {
-                    const data = buffered;
-                    buffered = "";
-                    firstChunkSent = true;
-                    lastFlushAt = Date.now();
-                    await notify(requestId, { type: "chunk", data });
-                  }
-                }
-
-                buffered += decoder.decode();
-                if (buffered) {
-                  const data = buffered;
-                  buffered = "";
-                  await notify(requestId, { type: "chunk", data });
-                }
-                await notify(requestId, { type: "done" });
-              } catch (error) {
-                clearTimeout(timeoutId);
-                try {
-                  await notify(requestId, {
-                    type: "error",
-                    message:
-                      error instanceof Error ? error.message : String(error),
-                    errorName: error instanceof Error ? error.name : undefined,
-                  });
-                } catch {
-                  // Node may have cancelled the stream already.
-                }
-              } finally {
-                aborters?.delete(requestId);
-              }
-            })();
-
-            // Do not await the upstream fetch here. Returning immediately
-            // releases the per-account Playwright mutex while metadata/chunks
-            // continue through the exposed binding.
-            return true;
-          },
-          {
-            url,
-            method,
-            headers: browserHeaders,
-            body,
-            referrer,
-            requestId,
-            bindingName: BROWSER_STREAM_BINDING,
-            abortersKey: BROWSER_ABORTERS_KEY,
-            flushBytes: BROWSER_STREAM_FLUSH_BYTES,
-            flushMs: BROWSER_STREAM_FLUSH_MS,
-            timeoutMs: metadataTimeoutMs,
-          },
-        );
+        const streamParams = {
+          url,
+          method,
+          headers: browserHeaders,
+          body,
+          referrer,
+          requestId,
+          bindingName: BROWSER_STREAM_BINDING,
+          abortersKey: BROWSER_ABORTERS_KEY,
+          flushBytes: BROWSER_STREAM_FLUSH_BYTES,
+          flushMs: BROWSER_STREAM_FLUSH_MS,
+          timeoutMs: metadataTimeoutMs,
+        };
+        const streamExpression = `(${BROWSER_STREAM_SOURCE})(${JSON.stringify(streamParams)})`;
+        // Main world first: its fetch is hooked by baxiaCommon, so the gate can
+        // drop our captured pair and let AWSC mint a live banner. The isolated
+        // world (page.evaluate fallback) bypasses that hook, so it only ever
+        // makes sense with the captured pair attached.
+        if (config.qwen.letAwscMintUa) {
+          const mainWorld = await evaluateInMainWorld(page, streamExpression);
+          if (mainWorld.ok && mainWorld.value === true) return true;
+          logger.debug(
+            `[Qwen] Main-world stream start unavailable (${mainWorld.ok ? "unexpected-result" : mainWorld.error}); falling back to isolated evaluate`,
+          );
+        }
+        return (await page.evaluate(streamExpression)) as boolean;
       },
       undefined,
       startOperationTimeoutMs,
@@ -1730,6 +1897,16 @@ async function createQwenBrowserResponse(
 
     if (signal.aborted) {
       throw new DOMException("The operation was aborted", "AbortError");
+    }
+
+    if (metadata.antiBot === "awsc") {
+      logger.debug(
+        `[Qwen] Anti-bot banner minted in-page by AWSC (account=${accountId})`,
+      );
+    } else if (metadata.antiBot === "captured") {
+      logger.debug(
+        `[Qwen] Anti-bot banner replayed from capture (account=${accountId}, reason=${metadata.antiBotReason ?? "unknown"})`,
+      );
     }
 
     const stream = new ReadableStream<Uint8Array>({

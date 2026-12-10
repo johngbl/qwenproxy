@@ -13,6 +13,9 @@ import {
   recordWafHardBlock,
   noteWafRecovery,
   getWafHardBlockCount,
+  setWafIdentityStore,
+  hydrateFingerprintRotations,
+  WAF_DEVICE_COOKIE_PATTERN,
 } from "../core/waf-isolation.ts";
 import {
   getAccountCooldownInfo,
@@ -94,4 +97,112 @@ test("escalation never exceeds the configured cap", () => {
     `cooldown ${last} must stay capped`,
   );
   clearAccountCooldown(acc);
+});
+
+test("a hard block invalidates the stale anti-bot headers and persists the salt", async () => {
+  const acc = "waf-hard-store";
+  clearAccountCooldown(acc);
+  clearFingerprintCache();
+
+  const invalidated: string[] = [];
+  const saved: Array<{ accountId: string; salt: number }> = [];
+  setWafIdentityStore({
+    async invalidateAntiBotHeaders(id: string) {
+      invalidated.push(id);
+    },
+    async saveFingerprintRotation(id: string, salt: number) {
+      saved.push({ accountId: id, salt });
+    },
+    listFingerprintRotations() {
+      return [];
+    },
+  });
+
+  try {
+    const result = recordWafHardBlock(acc);
+    assert.equal(result.fingerprintRotated, true);
+    // Fire-and-forget: let the microtask queue drain before asserting.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(
+      invalidated,
+      [acc],
+      "the pre-rotation bx-ua/bx-umidtoken pair must be dropped",
+    );
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0]!.accountId, acc);
+    assert.ok(saved[0]!.salt > 0, "rotation salt must be persisted");
+  } finally {
+    setWafIdentityStore(null);
+    clearAccountCooldown(acc);
+    clearFingerprintCache();
+  }
+});
+
+test("hydration restores a persisted rotation before the identity is reused", async () => {
+  const acc = "waf-hydrate";
+  clearFingerprintCache();
+  const freshSeed = getFingerprintProfile(acc).seed;
+
+  setWafIdentityStore({
+    async invalidateAntiBotHeaders() {},
+    async saveFingerprintRotation() {},
+    async listFingerprintRotations() {
+      return [{ accountId: acc, salt: 3 }];
+    },
+  });
+
+  try {
+    const restored = await hydrateFingerprintRotations();
+    assert.equal(restored, 1);
+    assert.notEqual(
+      getFingerprintProfile(acc).seed,
+      freshSeed,
+      "a restart must not fall back to the flagged identity",
+    );
+  } finally {
+    setWafIdentityStore(null);
+    clearFingerprintCache();
+  }
+});
+
+test("device cookie purge pattern matches WAF cookies but never auth cookies", () => {
+  const deviceCookies = [
+    "x5sec",
+    "x5sec_v3",
+    "x5sectag",
+    "_____tmd_____",
+    "bx-umidtoken",
+    "bx_ua",
+    "_uab_utm",
+    "tfstk",
+    "isg",
+    "cna",
+    "lsp",
+    "ssxmod_itna",
+    "ssxmod_itna2",
+  ];
+  for (const name of deviceCookies) {
+    assert.equal(
+      WAF_DEVICE_COOKIE_PATTERN.test(name),
+      true,
+      `${name} is a device/WAF cookie and must be purged on rotation`,
+    );
+  }
+
+  const authCookies = [
+    "token",
+    "refresh_token",
+    "qwen_session",
+    "session_id",
+    "acw_tc",
+    "cdn_sec_tc",
+  ];
+  for (const name of authCookies) {
+    assert.equal(
+      WAF_DEVICE_COOKIE_PATTERN.test(name),
+      false,
+      `${name} belongs to the account session and must survive the purge`,
+    );
+  }
 });

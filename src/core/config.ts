@@ -42,6 +42,11 @@ const envSchema = z
     // tokens regardless of this flag (buildCompletionHeaders). Set true
     // to inject them everywhere (legacy behavior).
     QWEN_SEND_BX_UA: z.string().default("false"),
+    // Let baxiaCommon.js mint bx-ua/bx-umidtoken per request. Its fetch hook
+    // skips generation when the caller already set bx-ua, so forwarding the
+    // captured pair suppresses the live banner. "false" restores the old
+    // replay-everything behavior.
+    QWEN_LET_AWSC_MINT_UA: z.string().default("true"),
     // Conversation mode: "thread-temp" (default) reuses the upstream Qwen
     // chat via parent_id inside ephemeral local chats (chat_mode:"local");
     // "thread" persists chats in the Qwen account's web history
@@ -405,6 +410,14 @@ export const config = {
       parseInt(env.AUTO_CLEAN_CHAT_MAX_AGE_HOURS) || 168,
     ),
     sendBxUa: env.QWEN_SEND_BX_UA === "true",
+    /**
+     * Let Alibaba's `baxiaCommon.js` mint `bx-ua`/`bx-umidtoken` per request
+     * instead of replaying the captured pair. Its fetch hook skips generation
+     * whenever a caller already supplied `bx-ua`, so forwarding the cached
+     * value suppresses the live banner and replays a stale one. Default on;
+     * the in-page gate falls back to the captured pair when AWSC is not ready.
+     */
+    letAwscMintUa: env.QWEN_LET_AWSC_MINT_UA !== "false",
     /** Deployed web bundle version sent as the `version` API header. */
     webVersion: env.QWEN_WEB_VERSION,
   },

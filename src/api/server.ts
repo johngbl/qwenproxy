@@ -828,6 +828,16 @@ export async function startServer(options?: {
     const { initPlaywrightForAccount, isPlaywrightInitialized } =
       await import("../services/playwright.ts");
 
+    // Re-apply fingerprint rotations BEFORE any context is created. Warming on
+    // the pre-rotation seed is what resurrects a WAF-flagged device identity.
+    const { hydrateFingerprintRotations } = await import("../core/waf-isolation.ts");
+    const restoredRotations = await hydrateFingerprintRotations();
+    if (restoredRotations > 0) {
+      console.log(
+        `🧬 [WafIsolation] Restored ${restoredRotations} persisted fingerprint rotation(s)`,
+      );
+    }
+
     const BATCH_SIZE = config.playwright.initBatchSize;
 
     if (accounts.length > 0) {

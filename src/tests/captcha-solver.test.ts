@@ -1003,6 +1003,11 @@ test("solveBaxiaCaptcha delegating top-level #puzzle-captcha-btn to Aliyun does 
     }),
   } as unknown as Page;
 
+  // Deadlock guard, not a latency budget: a real deadlock never settles, so the
+  // ceiling only has to sit well above the solver's own work (settleMs=100).
+  // 2s tripped under a 220s full-suite run where the event loop was saturated;
+  // the guard is cleared on completion so it cannot keep the loop alive.
+  let deadlockTimer: ReturnType<typeof setTimeout> | undefined;
   const solved = await Promise.race([
     solveBaxiaCaptcha(page, {
       maxAttempts: 1,
@@ -1010,10 +1015,15 @@ test("solveBaxiaCaptcha delegating top-level #puzzle-captcha-btn to Aliyun does 
       settleMs: 100,
       waitForMs: 0,
     }),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("solveBaxiaCaptcha deadlocked")), 2_000),
-    ),
-  ]);
+    new Promise<never>((_, reject) => {
+      deadlockTimer = setTimeout(
+        () => reject(new Error("solveBaxiaCaptcha deadlocked")),
+        10_000,
+      );
+    }),
+  ]).finally(() => {
+    if (deadlockTimer) clearTimeout(deadlockTimer);
+  });
 
   assert.equal(solved, true);
   assert.equal(dragged, true);

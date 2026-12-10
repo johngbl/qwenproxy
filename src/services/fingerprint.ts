@@ -202,6 +202,18 @@ export function rotateFingerprintSeed(accountId: string): number {
   return next;
 }
 
+/**
+ * Restore a persisted rotation salt at startup. Without this the process
+ * restarts on the original seed — the exact device identity a previous run was
+ * flagged on — and the challenge re-propagates on the first request.
+ */
+export function setFingerprintRotation(accountId: string, salt: number): void {
+  const normalized = Math.max(0, Math.trunc(salt));
+  if (normalized <= (rotationSalts.get(accountId) ?? 0)) return;
+  rotationSalts.set(accountId, normalized);
+  profileCache.delete(accountId);
+}
+
 export function getFingerprintRotation(accountId: string): number {
   return rotationSalts.get(accountId) ?? 0;
 }

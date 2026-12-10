@@ -197,6 +197,14 @@ function runMigrations(db: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_account_model_limits_until
       ON account_model_limits(until);
+
+    -- Per-account fingerprint rotation salt. Survives a process restart so an
+    -- account never falls back to a device identity the WAF already flagged.
+    CREATE TABLE IF NOT EXISTS fingerprint_rotations (
+      account_id TEXT PRIMARY KEY,
+      salt INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
   `);
 
   try {
@@ -488,6 +496,44 @@ export function getValidAuthSession(
 export function deleteAuthSession(accountId: string): void {
   const database = getDatabase();
   database.prepare("DELETE FROM qwen_auth_sessions WHERE account_id = ?").run(accountId);
+}
+
+/**
+ * Drop the anti-bot half of a persisted session after the device identity
+ * rotates. `bx-ua` / `bx-umidtoken` are minted by Baxia against the browser
+ * fingerprint that produced them; replaying them from a rotated context is a
+ * header/device mismatch the WAF rejects on sight. Cookie and refresh token are
+ * kept so the capture happens authenticated.
+ */
+export function clearAuthSessionAntiBotHeaders(accountId: string): void {
+  getDatabase()
+    .prepare(
+      `UPDATE qwen_auth_sessions SET bx_ua = '', bx_umidtoken = '', captured_at = 0
+       WHERE account_id = ?`,
+    )
+    .run(accountId);
+}
+
+export interface PersistedFingerprintRotation {
+  accountId: string;
+  salt: number;
+}
+
+export function listFingerprintRotations(): PersistedFingerprintRotation[] {
+  const rows = getDatabase()
+    .prepare(`SELECT account_id, salt FROM fingerprint_rotations WHERE salt > 0`)
+    .all() as Array<{ account_id: string; salt: number }>;
+  return rows.map((row) => ({ accountId: row.account_id, salt: Number(row.salt) || 0 }));
+}
+
+export function saveFingerprintRotation(accountId: string, salt: number): void {
+  getDatabase()
+    .prepare(
+      `INSERT INTO fingerprint_rotations (account_id, salt, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET salt = excluded.salt, updated_at = excluded.updated_at`,
+    )
+    .run(accountId, Math.max(0, Math.trunc(salt)), Date.now());
 }
 
 export interface PersistedModelLimit {
