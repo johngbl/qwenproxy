@@ -2921,7 +2921,7 @@ async function loginViaApi(
     const requestId = crypto.randomUUID();
     const webVersion = getQwenWebVersion();
 
-    const evalRes = await page
+    const evalPromise = page
       .evaluate(
         async ({ email, password, signinUrl, requestId, tz, version, storedBxUa, storedBxUmid, storedBxV }) => {
           try {
@@ -2968,6 +2968,18 @@ async function loginViaApi(
         },
       )
       .catch(() => null);
+    // Outer race guard: the in-page fetch has its own AbortSignal, but if the
+    // evaluate itself stalls (hung renderer/WAF-held page), login must still
+    // unwind instead of parking the account init forever.
+    let signinGuardTimer: ReturnType<typeof setTimeout> | undefined;
+    const evalRes = await Promise.race([
+      evalPromise,
+      new Promise<null>((resolve) => {
+        signinGuardTimer = setTimeout(() => resolve(null), 35_000);
+      }),
+    ]).finally(() => {
+      if (signinGuardTimer) clearTimeout(signinGuardTimer);
+    });
 
     let data: any = evalRes?.data;
     let signinSuccess = Boolean(
@@ -2981,7 +2993,7 @@ async function loginViaApi(
     // Fallback to legacy chat.qwen.ai endpoint if auth.qwen.ai did not succeed
     if (!signinSuccess && !data?.data?.code) {
       const fallbackUrl = qwenUrl("/api/v2/auths/signin");
-      const fallbackRes = await page
+      const fallbackPromise = page
         .evaluate(
           async ({ email, password, fallbackUrl, requestId, tz, version, storedBxUa, storedBxUmid, storedBxV }) => {
             try {
@@ -3027,6 +3039,15 @@ async function loginViaApi(
           },
         )
         .catch(() => null);
+      let fallbackGuardTimer: ReturnType<typeof setTimeout> | undefined;
+      const fallbackRes = await Promise.race([
+        fallbackPromise,
+        new Promise<null>((resolve) => {
+          fallbackGuardTimer = setTimeout(() => resolve(null), 25_000);
+        }),
+      ]).finally(() => {
+        if (fallbackGuardTimer) clearTimeout(fallbackGuardTimer);
+      });
 
       if (fallbackRes?.data) {
         data = fallbackRes.data;
