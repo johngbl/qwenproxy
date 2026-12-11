@@ -257,6 +257,117 @@ test("parseRequestBody uploads current-message files and keeps text", async () =
   }
 });
 
+test("parseRequestBody uploads OpenAI file parts ({type:file,file:{file_data}})", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "req-1",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/nota.txt?signature=123",
+            file_path: "uploads/nota.txt",
+            file_id: "file-9",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const dataUrl = `data:text/plain;base64,${Buffer.from("hello file").toString("base64")}`;
+  try {
+    const parsed = await parseRequestBody(
+      mockContext({
+        model: "qwen3.7-plus",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "read this file" },
+              {
+                type: "file",
+                file: { filename: "nota.txt", file_data: dataUrl },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    assert.strictEqual(parsed.allFiles.length, 1);
+    assert.strictEqual(parsed.currentFiles.length, 1);
+    assert.strictEqual(parsed.allFiles[0].name, "nota.txt");
+    assert.strictEqual(parsed.allFiles[0].url, "https://oss.example/nota.txt");
+    assert.ok(parsed.currentPrompt.includes("read this file"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("parseRequestBody uploads AI-SDK file parts ({type:file,mime,url})", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "req-1",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/file.txt?signature=123",
+            file_path: "uploads/file.txt",
+            file_id: "file-10",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const dataUrl = `data:text/plain;base64,${Buffer.from("pasted text").toString("base64")}`;
+  try {
+    const parsed = await parseRequestBody(
+      mockContext({
+        model: "qwen3.7-plus",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "what is in the paste?" },
+              { type: "file", mime: "text/plain", url: dataUrl },
+            ],
+          },
+        ],
+      }),
+    );
+    assert.strictEqual(parsed.allFiles.length, 1);
+    assert.strictEqual(parsed.currentFiles.length, 1);
+    assert.ok(
+      parsed.allFiles[0].name.endsWith(".txt"),
+      `expected generated .txt filename, got ${parsed.allFiles[0].name}`,
+    );
+    assert.ok(parsed.currentPrompt.includes("what is in the paste?"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("parseRequestBody skips upload for media in older messages", async () => {
   const parsed = await parseRequestBody(
     mockContext({

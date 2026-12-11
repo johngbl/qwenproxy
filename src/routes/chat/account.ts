@@ -70,6 +70,7 @@ import {
   type ContextMeterMode,
 } from "../../services/context-meter.ts";
 import type { QwenFileEntry } from "../upload.ts";
+import { reuploadQwenFilesForAccount } from "../upload.ts";
 import type { Message } from "../../utils/types.ts";
 import { buildRepeatedToolCallReminder } from "../../utils/tool-call-guard.ts";
 import {
@@ -1340,6 +1341,15 @@ async function tryCreateStreamWithRetry(
 					acquireDeadlineTimer = setTimeout(checkDeadline, acquireDeadlineMs);
 					acquireDeadlineTimer.unref?.();
 				});
+				if (params.allFiles.length > 0 && currentAccountId !== "global") {
+					// Documents are STS-bound to the uploading account (accounts[0]
+					// at parse time); after rotation Qwen hides other accounts'
+					// documents from the model. Re-upload under this account.
+					params.allFiles = await reuploadQwenFilesForAccount(
+						params.allFiles,
+						currentAccountId,
+					).catch(() => params.allFiles);
+				}
 				result = await Promise.race([
 					createQwenStream(
 						promptForUpstream,

@@ -146,7 +146,11 @@ async function buildPromptFromMessages(
           (p.type === "image_url" && p.image_url?.url) ||
           (p.type === "video_url" && p.video_url?.url) ||
           (p.type === "audio_url" && p.audio_url?.url) ||
-          (p.type === "file_url" && p.file_url?.url),
+          (p.type === "file_url" && p.file_url?.url) ||
+          // OpenAI/AI-SDK file attachments (pasted text, local files):
+          // {type:"file", file:{file_data,filename}} or {type:"file", mime, url}.
+          (p.type === "file" &&
+            (p.file?.file_data || p.url || p.file_url?.url || p.data)),
       );
 
       if (imageParts.length > 0 && isCurrentMessage) {

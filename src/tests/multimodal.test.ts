@@ -3,7 +3,10 @@ import assert from "node:assert";
 
 process.env.TEST_MOCK_QWEN_AUTH = "true";
 
-import { processImagesForQwen } from "../routes/upload.ts";
+import {
+  processImagesForQwen,
+  reuploadQwenFilesForAccount,
+} from "../routes/upload.ts";
 import { formatGeneratedVideoContent } from "../routes/chat/media.ts";
 import { fetchQwenModels } from "../services/qwen.ts";
 import {
@@ -235,6 +238,78 @@ test("processImagesForQwen re-uploads remote HTTP files to Qwen OSS", async () =
       "application/pdf",
     );
     assert.strictEqual(result.files[0].size, remoteBuffer.length);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("reuploadQwenFilesForAccount re-binds document files to the completion account", async () => {
+  const originalFetch = globalThis.fetch;
+  let stsRequests = 0;
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      stsRequests++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: `req-${stsRequests}`,
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: `https://oss.example/docs/file-${stsRequests}.txt?signature=123`,
+            file_path: `uploads/file-${stsRequests}.txt`,
+            file_id: `file-${stsRequests}`,
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input);
+  };
+
+  const headers = {
+    cookie: "token=mock",
+    "user-agent": "mock",
+    "bx-ua": "mock-bx-ua",
+    "bx-umidtoken": "mock-bx-umidtoken",
+    "bx-v": "2.5.36",
+  };
+  const dataUrl = `data:text/plain;base64,${Buffer.from("hello rotated").toString("base64")}`;
+
+  try {
+    const result = await processImagesForQwen(
+      [
+        { type: "text", text: "read" },
+        { type: "file", file: { filename: "nota.txt", file_data: dataUrl } },
+      ],
+      headers,
+      "account-a",
+    );
+    assert.strictEqual(result.files.length, 1);
+    assert.strictEqual(result.files[0].id, "file-1");
+    assert.strictEqual(stsRequests, 1);
+
+    // Same owner: no-op, no extra STS request.
+    const same = await reuploadQwenFilesForAccount(result.files, "account-a");
+    assert.strictEqual(same[0].id, "file-1");
+    assert.strictEqual(stsRequests, 1);
+
+    // Rotated owner: fresh STS/upload, entry id+url swapped in place.
+    const rotated = await reuploadQwenFilesForAccount(result.files, "account-b");
+    assert.strictEqual(rotated[0].id, "file-2");
+    assert.strictEqual(rotated[0].file.id, "file-2");
+    assert.strictEqual(rotated[0].url, "https://oss.example/docs/file-2.txt");
+    assert.strictEqual(stsRequests, 2);
+
+    // Second rotation back: uploads again under the new owner.
+    const back = await reuploadQwenFilesForAccount(result.files, "account-b");
+    assert.strictEqual(back[0].id, "file-2", "already-owned entries are not re-uploaded");
+    assert.strictEqual(stsRequests, 2);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -666,23 +666,132 @@ export interface QwenFileEntry {
   uploadTaskId: string;
 }
 
+type ProcessableContentPart = {
+  type: string;
+  text?: string;
+  image_url?: { url: string };
+  video_url?: { url: string };
+  audio_url?: { url: string };
+  file_url?: { url: string };
+  file?: { file_data?: string; filename?: string };
+  mime?: string;
+  url?: string;
+  filename?: string;
+  data?: string;
+};
+
+/**
+ * Resolve an OpenAI/AI-SDK `file` part to its payload URL + optional
+ * filename. Shapes seen in the wild: OpenAI
+ * {file:{file_data,filename}} (data URL or raw base64) and AI-SDK/OpenCode
+ * pass-through {mime,url,filename} / {data}. Without this, non-image
+ * attachments (pasted text, downloaded .txt/.pdf) never matched the
+ * *_url filter and were silently dropped before upload — the model then
+ * truthfully answered that no attachment had arrived.
+ */
+function resolveFilePart(
+  part: ProcessableContentPart,
+): { url: string; filename?: string } | null {
+  if (part.type !== "file") return null;
+  const url =
+    part.file?.file_data || part.url || part.file_url?.url || part.data || "";
+  if (!url) return null;
+  return { url, filename: part.file?.filename || part.filename };
+}
+
+function isRawBase64(value: string): boolean {
+  return /^[A-Za-z0-9+/=\s]+$/.test(value) && value.length % 4 === 0;
+}
+
+interface RetainedFilePayload {
+  buffer: Buffer;
+  filename: string;
+  accountId?: string;
+}
+
+/**
+ * Buffers behind each produced QwenFileEntry, keyed by entry identity so
+ * cloned entries simply miss the cache. Document files are STS-bound to
+ * the uploading account (validation uploads under accounts[0] before the
+ * pool picks a completion account) and Qwen silently hides other
+ * accounts' documents from the model; images resolve by URL and are not
+ * affected. The WeakMap keeps buffers alive only while entries are.
+ */
+const retainedFilePayloads = new WeakMap<QwenFileEntry, RetainedFilePayload>();
+
+async function buildUploadHeadersForAccount(
+  accountId: string,
+): Promise<Record<string, string>> {
+  const { cookie, userAgent, bxV, bxUa, bxUmidtoken } =
+    await getBasicHeaders(accountId);
+  const headers: Record<string, string> = {
+    cookie,
+    "user-agent": userAgent,
+    "bx-v": bxV,
+  };
+  if (bxUa) headers["bx-ua"] = bxUa;
+  if (bxUmidtoken) headers["bx-umidtoken"] = bxUmidtoken;
+  return headers;
+}
+
+/**
+ * Re-upload retained document buffers under the completion account when
+ * pool rotation picked a different account than the uploader. Entries
+ * already owned by the target (or without a retained buffer) are kept
+ * as-is; per-entry failures keep the original entry and warn.
+ */
+export async function reuploadQwenFilesForAccount(
+  files: QwenFileEntry[],
+  targetAccountId: string,
+): Promise<QwenFileEntry[]> {
+  if (!targetAccountId || files.length === 0) return files;
+  let targetHeaders: Record<string, string> | null = null;
+  for (const entry of files) {
+    const retained = retainedFilePayloads.get(entry);
+    if (!retained || retained.accountId === targetAccountId) continue;
+    try {
+      targetHeaders ??= await buildUploadHeadersForAccount(targetAccountId);
+      const typeInfo = detectFileType(retained.filename);
+      const stsData = await getSTSToken(
+        retained.filename,
+        retained.buffer.length,
+        typeInfo.qwenFileType,
+        targetHeaders,
+        targetAccountId,
+      );
+      const fileUrl = await uploadToOSS(
+        retained.buffer,
+        stsData,
+        retained.filename,
+      );
+      entry.id = stsData.file_id;
+      entry.url = fileUrl;
+      entry.file.id = stsData.file_id;
+      retained.accountId = targetAccountId;
+    } catch (err: any) {
+      console.warn(
+        `[Upload] Failed to re-upload attachment under completion account, keeping original: ${err?.message}`,
+      );
+    }
+  }
+  return files;
+}
+
 /**
  * Process OpenAI-style image/video content into Qwen file format
  */
 export async function processImagesForQwen(
-  content: Array<{
-    type: string;
-    text?: string;
-    image_url?: { url: string };
-    video_url?: { url: string };
-    audio_url?: { url: string };
-    file_url?: { url: string };
-  }>,
+  content: ProcessableContentPart[],
   headers: Record<string, string>,
   accountId?: string,
 ): Promise<{ text: string; files: QwenFileEntry[] }> {
   const textParts: string[] = [];
   const files: QwenFileEntry[] = [];
+  const ownerAccountId =
+    accountId ??
+    (await import("../core/accounts.ts")
+      .then((m) => m.loadAccounts()[0]?.id)
+      .catch(() => undefined));
 
   for (const part of content) {
     if (part.type === "text" && part.text) {
@@ -691,26 +800,32 @@ export async function processImagesForQwen(
       (part.type === "image_url" && part.image_url?.url) ||
       (part.type === "video_url" && part.video_url?.url) ||
       (part.type === "audio_url" && part.audio_url?.url) ||
-      (part.type === "file_url" && part.file_url?.url)
+      (part.type === "file_url" && part.file_url?.url) ||
+      resolveFilePart(part) !== null
     ) {
+      const filePart = resolveFilePart(part);
       const mediaUrl =
-        part.type === "video_url"
-          ? part.video_url!.url
-          : part.type === "audio_url"
-            ? part.audio_url!.url
-            : part.type === "file_url"
-              ? part.file_url!.url
-              : part.image_url!.url;
+        part.type === "file" && filePart
+          ? filePart.url
+          : part.type === "video_url"
+            ? part.video_url!.url
+            : part.type === "audio_url"
+              ? part.audio_url!.url
+              : part.type === "file_url"
+                ? part.file_url!.url
+                : part.image_url!.url;
       let fileUrl = "";
       let filename = "";
       let fileSize = 0;
       let fileId = "";
+      let retainedBuffer: Buffer | null = null;
 
       if (mediaUrl.startsWith("http://") || mediaUrl.startsWith("https://")) {
         try {
           const remoteMedia = await downloadRemoteMedia(mediaUrl);
           filename = remoteMedia.filename;
           fileSize = remoteMedia.buffer.length;
+          retainedBuffer = remoteMedia.buffer;
           const typeInfo = detectFileType(filename);
           const stsData = await getSTSToken(
             filename,
@@ -731,18 +846,25 @@ export async function processImagesForQwen(
           );
           continue;
         }
-      } else if (mediaUrl.startsWith("data:")) {
+      } else if (mediaUrl.startsWith("data:") || isRawBase64(mediaUrl)) {
         try {
-          // Detect type from data URI
-          const dataMime = mediaUrl.match(/^data:([^;]+)/)?.[1] || "";
+          // Detect type from data URI (or the file part's declared mime for
+          // raw-base64 OpenAI file_data payloads).
+          const isDataUrl = mediaUrl.startsWith("data:");
+          const dataMime = isDataUrl
+            ? mediaUrl.match(/^data:([^;]+)/)?.[1] || ""
+            : part.mime || "";
           const isVideoData = dataMime.startsWith("video/");
           const isAudioData = dataMime.startsWith("audio/");
           const detectedExt =
             getExtensionFromMime(dataMime) ||
             (isVideoData ? "mp4" : isAudioData ? "mp3" : "png");
-          const base64Data = mediaUrl.split(",")[1];
+          const base64Data = isDataUrl ? mediaUrl.split(",")[1] : mediaUrl;
           const buffer = Buffer.from(base64Data, "base64");
-          filename = `${isVideoData ? "video" : isAudioData ? "audio" : "file"}_${Date.now()}.${detectedExt}`;
+          retainedBuffer = buffer;
+          filename =
+            filePart?.filename ||
+            `${isVideoData ? "video" : isAudioData ? "audio" : "file"}_${Date.now()}.${detectedExt}`;
           fileSize = buffer.length;
           const typeInfo = detectFileType(filename);
           const stsData = await getSTSToken(
@@ -762,7 +884,7 @@ export async function processImagesForQwen(
 
       if (fileUrl) {
         const typeInfo = detectFileType(filename);
-        files.push({
+        const entry: QwenFileEntry = {
           type: typeInfo.showType,
           file: {
             created_at: Date.now(),
@@ -797,7 +919,15 @@ export async function processImagesForQwen(
           showType: typeInfo.showType,
           file_class: typeInfo.fileClass,
           uploadTaskId: uuidv4(),
-        });
+        };
+        files.push(entry);
+        if (retainedBuffer) {
+          retainedFilePayloads.set(entry, {
+            buffer: retainedBuffer,
+            filename,
+            accountId: ownerAccountId,
+          });
+        }
       }
     }
   }
