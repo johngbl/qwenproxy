@@ -660,6 +660,70 @@ async function hasVisibleChallengeMarkers(page: Page): Promise<boolean> {
   }
 }
 
+export interface CaptureStuckDiagnostics {
+  urlPath: string;
+  title: string;
+  /** Visible modal/dialog texts (bounded), e.g. new-account onboarding. */
+  modals: string[];
+  composerValueLength: number;
+  sendDisabled: boolean | null;
+}
+
+/**
+ * Snapshot of what is actually on screen when a capture send produced no
+ * chats/new request. The grace watcher only recognises Baxia/Aliyun
+ * challenge surfaces; a new-account onboarding/terms modal (or any other
+ * overlay) otherwise leaves the failure indistinguishable from a dead
+ * session in remote logs. Texts are bounded and only modal/dialog content
+ * is sampled — never the composer's content beyond its length.
+ */
+export async function collectCaptureStuckDiagnostics(
+  page: Page,
+): Promise<CaptureStuckDiagnostics | null> {
+  if (typeof (page as any).evaluate !== "function") return null;
+  try {
+    return await page.evaluate(() => {
+      const modalSelector =
+        '.ant-modal, [role="dialog"], [class*="modal" i], [class*="onboarding" i], [class*="welcome" i], [class*="age" i], [class*="terms" i], [class*="verify" i]';
+      const modals: string[] = [];
+      const els = document.querySelectorAll(modalSelector);
+      for (const el of els) {
+        if (modals.length >= 4) break;
+        const rects = (el as HTMLElement).getClientRects?.();
+        if (!rects || rects.length === 0) continue;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const text = ((el as HTMLElement).innerText || el.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 220);
+        if (text) modals.push(text);
+      }
+      const composer = document.querySelector(
+        "textarea.message-input-textarea, textarea",
+      ) as HTMLTextAreaElement | null;
+      const sendBtn = document.querySelector(
+        ".message-input-right-button-send .send-button, .message-input-right-button-send button, .chat-prompt-send-button, button.send-button",
+      ) as HTMLButtonElement | null;
+      return {
+        urlPath: location.pathname,
+        title: document.title || "",
+        modals,
+        composerValueLength: composer ? composer.value.length : -1,
+        sendDisabled: sendBtn
+          ? Boolean(
+              sendBtn.disabled ||
+                sendBtn.classList.contains("disabled") ||
+                sendBtn.getAttribute("aria-disabled") === "true",
+            )
+          : null,
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A challenge blocking the chat page makes the send button inert, so header
  * capture would wait out its whole timeout and report the account as broken.
@@ -4496,6 +4560,16 @@ export async function captureQwenHeaders(
         if (settled) return;
         await waitForRetrigger();
         if (settled) return;
+        if (lastAttemptGraceTimedOut && !headersCaptured) {
+          const diag = await collectCaptureStuckDiagnostics(page).catch(
+            () => null,
+          );
+          if (diag) {
+            console.warn(
+              `🧭 [Playwright] Header capture stuck diagnostics for ${accountId} (attempt ${attempt}): url=${diag.urlPath} title=${JSON.stringify(diag.title)} modals=${JSON.stringify(diag.modals)} composerLen=${diag.composerValueLength} sendDisabled=${diag.sendDisabled}`,
+            );
+          }
+        }
         if (remainingBudgetMs() <= 0) break;
       }
 

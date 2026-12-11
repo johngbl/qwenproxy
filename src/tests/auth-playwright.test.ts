@@ -939,3 +939,50 @@ test("captureQwenHeaders backs off fast after a recent failure instead of re-ent
     "the second capture within the backoff window must fail fast, not re-spend the budget",
   );
 });
+
+test("collectCaptureStuckDiagnostics surfaces visible onboarding modal text and composer state", async () => {
+  const { collectCaptureStuckDiagnostics } = await import(
+    "../services/playwright.ts"
+  );
+  const prevDoc = (globalThis as any).document;
+  const prevWin = (globalThis as any).window;
+  const prevLoc = (globalThis as any).location;
+  const modalEl = {
+    innerText: "Welcome to Qwen\nPlease confirm your age to continue",
+    textContent: "",
+    getClientRects: () => [{}],
+  };
+  const composer = { value: "a" };
+  const sendBtn = {
+    disabled: true,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+  };
+  (globalThis as any).document = {
+    title: "Qwen Chat",
+    querySelectorAll: () => [modalEl],
+    querySelector: (sel: string) =>
+      sel.includes("textarea") ? composer : sendBtn,
+  };
+  (globalThis as any).window = {
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  };
+  (globalThis as any).location = { pathname: "/c/123" };
+  try {
+    const page = { evaluate: async (fn: any) => fn() } as any;
+    const diag = await collectCaptureStuckDiagnostics(page);
+    assert.equal(diag?.urlPath, "/c/123");
+    assert.deepEqual(diag?.modals, [
+      "Welcome to Qwen Please confirm your age to continue",
+    ]);
+    assert.equal(diag?.composerValueLength, 1);
+    assert.equal(diag?.sendDisabled, true);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWin;
+    if (prevLoc === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLoc;
+  }
+});
