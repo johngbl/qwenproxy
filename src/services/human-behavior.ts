@@ -206,7 +206,15 @@ export async function humanDrag(
     // Dwell before release — humans verify the handle is in place.
     await sleep(logNormalDelay(220, 0.5));
   } finally {
-    await page.mouse.up();
+    // A page closed mid-drag (watcher timeout / account switch) must not let
+    // mouse.up() throw a second Target-closed error masking the real one.
+    try {
+      const closed =
+        typeof (page as { isClosed?: unknown }).isClosed === "function"
+          ? page.isClosed()
+          : false;
+      if (!closed) await page.mouse.up();
+    } catch {}
   }
 }
 

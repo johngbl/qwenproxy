@@ -6,9 +6,13 @@ import {
   computeAliyunPuzzleOffset,
   extractBaxiaChallengeUrl,
   solveAliyunWafCaptcha,
+  solveAliyunWafCaptchaDetailed,
   solveBaxiaCaptcha,
+  solveBaxiaCaptchaDetailed,
   solveVisibleCaptcha,
+  startBaxiaCaptchaWatcher,
 } from "../services/captcha-solver.ts";
+import { humanDrag } from "../services/human-behavior.ts";
 
 type LocatorOptions = {
   isVisible?: () => Promise<boolean>;
@@ -1813,4 +1817,115 @@ test("connect-order solver clicks tiles in strip order and clears the widget", a
   } finally {
     captured.restore();
   }
+});
+
+test("detailed solvers report no_challenge (not failed) when nothing is visible", async () => {
+  const page = pageWithLocators({}, baxiaFrame(locator(), locator()));
+
+  const baxia = await solveBaxiaCaptchaDetailed(page);
+  assert.equal(baxia.outcome, "no_challenge");
+  assert.equal(baxia.attemptsRun, 0);
+  assert.equal(baxia.interactionsRun, 0);
+
+  const aliyun = await solveAliyunWafCaptchaDetailed(page);
+  assert.equal(aliyun.outcome, "no_challenge");
+  assert.equal(aliyun.widget, "aliyun");
+});
+
+test("captcha watcher never spends failure budget on no-challenge polls", async () => {
+  const page = pageWithLocators({}, baxiaFrame(locator(), locator()));
+  const watcher = startBaxiaCaptchaWatcher(page, 300, { retryDelayMs: 0 });
+
+  const result = await watcher.result;
+  assert.equal(result.status, "timeout");
+  assert.equal(result.cycles, 0);
+  assert.equal(result.interactions, 0);
+  assert.equal(await watcher.promise, false);
+});
+
+test("captcha watcher exhausts after two detected-failure cycles with interactions", async () => {
+  const visible = () => Promise.resolve(true);
+  const slider = locator({
+    waitFor: async () => undefined,
+    boundingBox: async () => ({ x: 10, y: 20, width: 40, height: 40 }),
+  });
+  const track = locator({
+    boundingBox: async () => ({ x: 10, y: 20, width: 300, height: 40 }),
+  });
+  let drags = 0;
+  const page = pageWithLocators(
+    {
+      ".baxia-dialog": locator({ isVisible: visible }),
+      "#baxia-dialog-content": locator({ isVisible: visible }),
+      ".baxia-dialog #baxia-dialog-content iframe": locator({
+        isVisible: visible,
+      }),
+    },
+    baxiaFrame(slider, track),
+    {
+      move: async () => undefined,
+      down: async () => {
+        drags++;
+      },
+      up: async () => undefined,
+    } as unknown as Page["mouse"],
+  );
+  const captured = captureWarnings();
+  try {
+    const watcher = startBaxiaCaptchaWatcher(page, 20_000, {
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      settleMs: 0,
+    });
+    const result = await watcher.result;
+    assert.equal(result.status, "exhausted");
+    assert.equal(result.cycles, 2, "exactly the two-cycle failure budget");
+    assert.equal(result.attempts, 2, "one attempt per cycle (maxAttempts=1)");
+    assert.equal(result.interactions, 2);
+    assert.equal(drags, 2);
+    assert.equal(await watcher.promise, false);
+    assert.ok(
+      captured.warnings.some((warning) =>
+        warning.startsWith("⏭️ [Captcha] watcher_exhausted"),
+      ),
+      "exhaustion must be announced on the important log channel",
+    );
+  } finally {
+    captured.restore();
+  }
+});
+
+test("humanDrag does not let mouse.up mask errors when the page closed mid-drag", async () => {
+  let closed = false;
+  let upCalls = 0;
+  const closingPage = {
+    isClosed: () => closed,
+    mouse: {
+      move: async () => {
+        closed = true;
+      },
+      down: async () => undefined,
+      up: async () => {
+        upCalls++;
+        throw new Error("Target page, context or browser has been closed");
+      },
+    },
+  } as unknown as Page;
+  await humanDrag(closingPage, 0, 0, 120, 0, { overshoot: false });
+  assert.equal(upCalls, 0, "mouse.up is skipped entirely on a closed page");
+
+  let throwingUpCalls = 0;
+  const throwingPage = {
+    isClosed: () => false,
+    mouse: {
+      move: async () => undefined,
+      down: async () => undefined,
+      up: async () => {
+        throwingUpCalls++;
+        throw new Error("Target page, context or browser has been closed");
+      },
+    },
+  } as unknown as Page;
+  await humanDrag(throwingPage, 0, 0, 120, 0, { overshoot: false });
+  assert.equal(throwingUpCalls, 1, "mouse.up attempted once, error swallowed");
 });

@@ -10,6 +10,7 @@ const CAPTCHA_EVENT_EMOJI: Record<string, string> = {
   challenge_opened: "🚪",
   challenge_reload: "🔄",
   recovery_skipped: "⏭️",
+  watcher_exhausted: "⏭️",
   iframe_found: "🖼️",
   challenge_detected: "🧩",
   challenge_not_found: "🔎",
@@ -146,6 +147,15 @@ export interface BaxiaSolverOptions {
   retryDelayMs?: number;
   settleMs?: number;
   sliderTimeoutMs?: number;
+  /**
+   * Absolute epoch-ms deadline (watcher-owned). Internal waits clamp to the
+   * remaining budget and no new physical interaction starts unless the
+   * settle+interaction margin fits, so a caller timeout cannot close the
+   * page mid-drag.
+   */
+  deadlineMs?: number;
+  /** Watcher-only: detected-failure cycles (with interactions) before giving up. */
+  maxCycles?: number;
 }
 
 interface BaxiaLocatorContext {
@@ -175,6 +185,49 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 1_000;
 const DEFAULT_SETTLE_MS = 2_000;
 const DEFAULT_SLIDER_TIMEOUT_MS = 8_000;
+
+/**
+ * Rich internal outcome for one solve cycle. The public boolean APIs stay
+ * as-is; the watcher consumes this to tell "no challenge on screen" apart
+ * from "challenge detected and failed", which a boolean cannot express.
+ */
+export type CaptchaSolveOutcome = "solved" | "failed" | "no_challenge" | "aborted";
+
+export interface DetailedCaptchaSolveResult {
+  outcome: CaptchaSolveOutcome;
+  widget: "baxia" | "aliyun" | "connect" | null;
+  attemptsRun: number;
+  /** Physical interactions actually performed (drags / tile clicks). */
+  interactionsRun: number;
+  reason?: string;
+}
+
+function noChallengeResult(
+  widget: DetailedCaptchaSolveResult["widget"] = null,
+): DetailedCaptchaSolveResult {
+  return { outcome: "no_challenge", widget, attemptsRun: 0, interactionsRun: 0 };
+}
+
+/** humanDrag takes ~1.5-3.5s (approach + steps + dwells); reserve it whole. */
+const DRAG_MARGIN_MS = 3_500;
+
+function remainingMs(deadlineMs?: number): number {
+  return deadlineMs === undefined ? Number.POSITIVE_INFINITY : deadlineMs - Date.now();
+}
+
+function clampToDeadline(ms: number, deadlineMs?: number): number {
+  const remaining = remainingMs(deadlineMs);
+  return Number.isFinite(remaining) ? Math.max(0, Math.min(ms, remaining)) : ms;
+}
+
+/** True when a settle+interaction sequence can still complete by the deadline. */
+function hasInteractionMargin(
+  deadlineMs: number | undefined,
+  settleMs: number,
+  interactionMs: number,
+): boolean {
+  return remainingMs(deadlineMs) > settleMs + interactionMs;
+}
 
 /**
  * Aliyun WAF jigsaw challenge used by the sign-in page. It is a separate
@@ -807,6 +860,8 @@ export interface AliyunWafSolverOptions {
   retryDelayMs?: number;
   settleMs?: number;
   sliderTimeoutMs?: number;
+  /** Absolute epoch-ms deadline; waits clamp to it and drags need settle+drag margin. */
+  deadlineMs?: number;
 }
 
 /**
@@ -815,22 +870,31 @@ export interface AliyunWafSolverOptions {
  * server-supplied images, so the solver locates the hole by image analysis
  * before driving the slider with the same human-like drag as Baxia.
  */
-export async function solveAliyunWafCaptcha(
+export async function solveAliyunWafCaptchaDetailed(
   page: Page,
   options: AliyunWafSolverOptions = {},
-): Promise<boolean> {
+): Promise<DetailedCaptchaSolveResult> {
   const waitForMs = Math.max(0, options.waitForMs ?? 0);
   const detected = await findVisibleLocatorWithin(
     page,
     ALIYUN_WAF_BLOCK_SELECTORS,
     waitForMs,
   );
-  if (!detected) return false;
+  if (!detected) return noChallengeResult("aliyun");
 
   // The same physical-pointer rule as Baxia: two solvers must never
   // interleave drag events on one browser.
   return withCaptchaMouseLock(() =>
     solveAliyunWafCaptchaUnlocked(page, options, detected),
+  );
+}
+
+export async function solveAliyunWafCaptcha(
+  page: Page,
+  options: AliyunWafSolverOptions = {},
+): Promise<boolean> {
+  return (
+    (await solveAliyunWafCaptchaDetailed(page, options)).outcome === "solved"
   );
 }
 
@@ -842,7 +906,7 @@ async function solveAliyunWafCaptchaUnlocked(
     locator: Locator;
     frameContext?: AliyunFrameContext;
   } | null,
-): Promise<boolean> {
+): Promise<DetailedCaptchaSolveResult> {
   const maxAttempts = Math.max(
     1,
     Math.min(5, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS),
@@ -864,10 +928,10 @@ async function solveAliyunWafCaptchaUnlocked(
   } | null =
     preDetected ??
     (await findVisibleLocatorWithin(page, ALIYUN_WAF_BLOCK_SELECTORS, 0));
-  if (!detected) return false;
+  if (!detected) return noChallengeResult("aliyun");
 
   const block = detected.locator;
-  if (!(await isVisible(block))) return false;
+  if (!(await isVisible(block))) return noChallengeResult("aliyun");
   logBaxiaCaptcha("aliyun_detected", { selector: detected.selector });
 
   // Inside a Baxia dialog iframe the widget locators live on the frame
@@ -895,13 +959,27 @@ async function solveAliyunWafCaptchaUnlocked(
   }
 
   let lastReason = "unknown";
+  let attemptsRun = 0;
+  let interactionsRun = 0;
+  let aborted = false;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (typeof page.isClosed === "function" && page.isClosed()) {
       lastReason = "page_closed";
+      aborted = true;
       break;
     }
+    attemptsRun = attempt;
+    if (!hasInteractionMargin(options.deadlineMs, settleMs, DRAG_MARGIN_MS)) {
+      lastReason = "deadline_exceeded";
+      aborted = true;
+      break;
+    }
+    const sliderTimeout = Math.max(
+      100,
+      clampToDeadline(sliderTimeoutMs, options.deadlineMs),
+    );
     try {
-      const offset = await computeAliyunPuzzleOffset(evaluator);
+      let offset = await computeAliyunPuzzleOffset(evaluator);
       if (
         !offset.ok ||
         typeof offset.offsetX !== "number" ||
@@ -916,10 +994,10 @@ async function solveAliyunWafCaptchaUnlocked(
       } else {
         const slider = root.locator(ALIYUN_PUZZLE_SLIDER_SELECTOR).first();
         const track = root.locator(ALIYUN_PUZZLE_TRACK_SELECTOR).first();
-        await slider.waitFor({ state: "visible", timeout: sliderTimeoutMs });
+        await slider.waitFor({ state: "visible", timeout: sliderTimeout });
         const [sliderBox, trackBox] = await Promise.all([
-          slider.boundingBox({ timeout: sliderTimeoutMs }),
-          track.boundingBox({ timeout: sliderTimeoutMs }),
+          slider.boundingBox({ timeout: sliderTimeout }),
+          track.boundingBox({ timeout: sliderTimeout }),
         ]);
         if (!sliderBox || !trackBox || trackBox.width <= 0) {
           lastReason = "bounds_unavailable";
@@ -928,15 +1006,65 @@ async function solveAliyunWafCaptchaUnlocked(
             reason: lastReason,
           });
         } else {
+          // offset=0 usually means the previous failed puzzle is still on
+          // screen with the piece on the hole (watcher re-entry ~250ms after
+          // a failed cycle). Wait for the result banner to hide (fresh
+          // puzzle) and re-measure, capped: a degenerate permanent offset=0
+          // (seen in HAR captures) must consume the attempt, not loop.
+          let currentOffset = offset;
+          let dragDistance = 0;
+          let staleReads = 0;
+          while (true) {
+            const renderedWidth =
+              typeof currentOffset.bgWidthCss === "number" &&
+              currentOffset.bgWidthCss > 0
+                ? currentOffset.bgWidthCss
+                : trackBox.width;
+            const scaleNow = renderedWidth / currentOffset.naturalWidth!;
+            dragDistance = Math.round(currentOffset.offsetX! * scaleNow);
+            if (dragDistance > 0 || staleReads >= 2) break;
+            if (
+              !hasInteractionMargin(
+                options.deadlineMs,
+                settleMs,
+                DRAG_MARGIN_MS,
+              )
+            ) {
+              break;
+            }
+            staleReads++;
+            const resultLoc = root.locator(PUZZLE_RESULT_SELECTOR).first();
+            if (await isVisible(resultLoc)) {
+              await waitForHidden(
+                resultLoc,
+                clampToDeadline(
+                  Math.max(retryDelayMs, 2_000),
+                  options.deadlineMs,
+                ),
+              );
+            } else {
+              await sleep(clampToDeadline(retryDelayMs, options.deadlineMs));
+            }
+            const refreshed = await computeAliyunPuzzleOffset(evaluator);
+            if (
+              !refreshed.ok ||
+              typeof refreshed.offsetX !== "number" ||
+              typeof refreshed.naturalWidth !== "number" ||
+              refreshed.naturalWidth <= 0
+            ) {
+              break;
+            }
+            currentOffset = refreshed;
+          }
           const renderedWidth =
-            typeof offset.bgWidthCss === "number" && offset.bgWidthCss > 0
-              ? offset.bgWidthCss
+            typeof currentOffset.bgWidthCss === "number" &&
+            currentOffset.bgWidthCss > 0
+              ? currentOffset.bgWidthCss
               : trackBox.width;
-          const scale = renderedWidth / offset.naturalWidth;
-          const dragDistance = Math.round(offset.offsetX * scale);
+          const scale = renderedWidth / currentOffset.naturalWidth!;
           logBaxiaCaptcha("aliyun_geometry", {
             attempt,
-            offset: offset.offsetX,
+            offset: currentOffset.offsetX!,
             scale: Number(scale.toFixed(2)),
             distance: dragDistance,
           });
@@ -945,8 +1073,8 @@ async function solveAliyunWafCaptchaUnlocked(
           } else {
             const startX = sliderBox.x + sliderBox.width / 2;
             const startY = sliderBox.y + sliderBox.height / 2;
-            const initialPieceLeftCss = offset.pieceLeftCss;
-            const targetPieceLeftCss = offset.targetPieceLeftCss;
+            const initialPieceLeftCss = currentOffset.pieceLeftCss;
+            const targetPieceLeftCss = currentOffset.targetPieceLeftCss;
             const maxRailEndX =
               startX +
               Math.max(
@@ -954,6 +1082,7 @@ async function solveAliyunWafCaptchaUnlocked(
                 dragDistance,
               );
 
+            interactionsRun++;
             await humanDrag(
               page,
               startX,
@@ -963,7 +1092,7 @@ async function solveAliyunWafCaptchaUnlocked(
               {
                 overshoot: false,
                 adjustTargetX:
-                  !offset.pieceHasTransition &&
+                  !currentOffset.pieceHasTransition &&
                   typeof initialPieceLeftCss === "number" &&
                   typeof targetPieceLeftCss === "number"
                     ? async ({ currentX }) => {
@@ -992,7 +1121,7 @@ async function solveAliyunWafCaptchaUnlocked(
               await waitForAliyunSolved(
                 root,
                 block,
-                settleMs,
+                clampToDeadline(settleMs, options.deadlineMs),
                 frameContext
                   ? { iframeLocator: frameContext.iframeLocator ?? null }
                   : { page },
@@ -1003,7 +1132,13 @@ async function solveAliyunWafCaptchaUnlocked(
                 { attempt, distance: dragDistance },
                 true,
               );
-              return true;
+              return {
+                outcome: "solved",
+                widget: "aliyun",
+                attemptsRun,
+                interactionsRun,
+                reason: lastReason,
+              };
             }
             lastReason = "not_solved";
           }
@@ -1019,6 +1154,7 @@ async function solveAliyunWafCaptchaUnlocked(
         detail,
       });
       if (/has been closed|page closed|target closed/i.test(detail)) {
+        aborted = true;
         break;
       }
     }
@@ -1027,21 +1163,30 @@ async function solveAliyunWafCaptchaUnlocked(
       if (typeof root.locator === "function") {
         const puzzleResult = root.locator(PUZZLE_RESULT_SELECTOR).first();
         if (await isVisible(puzzleResult)) {
-          await waitForHidden(puzzleResult, Math.max(retryDelayMs, 4_000));
+          await waitForHidden(
+            puzzleResult,
+            clampToDeadline(Math.max(retryDelayMs, 4_000), options.deadlineMs),
+          );
         }
       }
       if (retryDelayMs > 0) {
-        await sleep(retryDelayMs);
+        await sleep(clampToDeadline(retryDelayMs, options.deadlineMs));
       }
     }
   }
 
   logBaxiaCaptcha(
     "aliyun_solve_failed",
-    { attempts: maxAttempts, reason: lastReason },
+    { attempts: attemptsRun, reason: lastReason },
     true,
   );
-  return false;
+  return {
+    outcome: aborted ? "aborted" : "failed",
+    widget: "aliyun",
+    attemptsRun,
+    interactionsRun,
+    reason: lastReason,
+  };
 }
 
 // ─── Connect-order click challenge ───────────────────────────────────────────
@@ -1106,8 +1251,9 @@ export function assignConnectOrder(matrix: number[][]): number[] {
  */
 export async function computeConnectOrderMatrix(
   evaluator: Page | Frame,
+  paintWaitMs?: number,
 ): Promise<ConnectOrderAnalysis> {
-  return evaluator.evaluate(
+  const work = evaluator.evaluate(
     async (): Promise<ConnectOrderAnalysis> => {
       const question = document.getElementById("connect-question-canvas") as HTMLCanvasElement | null;
       if (!question || !question.width || !question.height) {
@@ -1477,6 +1623,23 @@ export async function computeConnectOrderMatrix(
       };
     },
   );
+  // The in-page wait above polls on its own 20s paintDeadline; when a caller
+  // deadline is tighter, stop waiting Node-side at the clamped budget.
+  if (paintWaitMs === undefined) return work;
+  const budget = Math.max(250, Math.min(20_000, paintWaitMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<ConnectOrderAnalysis>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ ok: false, reason: "paint deadline" }),
+      budget,
+    );
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    void work.catch(() => {});
+  }
 }
 
 async function waitForConnectSolved(
@@ -1536,7 +1699,7 @@ async function solveConnectOrderUnlocked(
     locator: Locator;
     frameContext?: AliyunFrameContext;
   } | null,
-): Promise<boolean> {
+): Promise<DetailedCaptchaSolveResult> {
   const maxAttempts = Math.max(
     1,
     Math.min(5, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS),
@@ -1560,9 +1723,9 @@ async function solveConnectOrderUnlocked(
   } | null =
     preDetected ??
     (await findVisibleLocatorInRoot(root, CONNECT_CAPTCHA_SELECTORS));
-  if (!detected) return false;
+  if (!detected) return noChallengeResult("connect");
   const container = detected.locator;
-  if (!(await isVisible(container))) return false;
+  if (!(await isVisible(container))) return noChallengeResult("connect");
   logBaxiaCaptcha("connect_detected", { selector: detected.selector });
 
   if (frameContext && !frameContext.frame) {
@@ -1585,13 +1748,27 @@ async function solveConnectOrderUnlocked(
   }
 
   let lastReason = "unknown";
+  let attemptsRun = 0;
+  let interactionsRun = 0;
+  let aborted = false;
+  const connectSettleMs = Math.max(settleMs, 3_000);
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (typeof page.isClosed === "function" && page.isClosed()) {
       lastReason = "page_closed";
+      aborted = true;
+      break;
+    }
+    attemptsRun = attempt;
+    if (!hasInteractionMargin(options.deadlineMs, connectSettleMs, 3_000)) {
+      lastReason = "deadline_exceeded";
+      aborted = true;
       break;
     }
     try {
-      const analysis = await computeConnectOrderMatrix(evaluator);
+      const analysis = await computeConnectOrderMatrix(
+        evaluator,
+        clampToDeadline(20_000, options.deadlineMs),
+      );
       const matrix = analysis.matrix;
       if (
         !analysis.ok ||
@@ -1619,7 +1796,12 @@ async function solveConnectOrderUnlocked(
             .locator(`${CONNECT_TILE_SELECTOR_PREFIX}${tileIndex}`)
             .first();
           const box = await tile
-            .boundingBox({ timeout: sliderTimeoutMs })
+            .boundingBox({
+              timeout: Math.max(
+                100,
+                clampToDeadline(sliderTimeoutMs, options.deadlineMs),
+              ),
+            })
             .catch(() => null);
           if (!box) {
             boundsMissing = true;
@@ -1631,6 +1813,7 @@ async function solveConnectOrderUnlocked(
           await page.mouse.down();
           await sleep(60);
           await page.mouse.up();
+          interactionsRun++;
           await sleep(350 + Math.random() * 350);
         }
         if (boundsMissing) {
@@ -1639,7 +1822,7 @@ async function solveConnectOrderUnlocked(
           await waitForConnectSolved(
             root,
             container,
-            Math.max(settleMs, 3_000),
+            clampToDeadline(connectSettleMs, options.deadlineMs),
             frameContext
               ? { iframeLocator: frameContext.iframeLocator ?? null }
               : { page },
@@ -1650,7 +1833,13 @@ async function solveConnectOrderUnlocked(
             { attempt, order: order.join("-") },
             true,
           );
-          return true;
+          return {
+            outcome: "solved",
+            widget: "connect",
+            attemptsRun,
+            interactionsRun,
+            reason: lastReason,
+          };
         } else {
           lastReason = "not_solved";
         }
@@ -1664,6 +1853,7 @@ async function solveConnectOrderUnlocked(
         detail,
       });
       if (/has been closed|page closed|target closed/i.test(detail)) {
+        aborted = true;
         break;
       }
     }
@@ -1673,26 +1863,44 @@ async function solveConnectOrderUnlocked(
       if (await isVisible(refresh)) {
         await refresh.click({ force: true }).catch(() => {});
       }
-      if (retryDelayMs > 0) await sleep(retryDelayMs);
+      if (retryDelayMs > 0) {
+        await sleep(clampToDeadline(retryDelayMs, options.deadlineMs));
+      }
     }
   }
 
   logBaxiaCaptcha(
     "connect_solve_failed",
-    { attempts: maxAttempts, reason: lastReason },
+    { attempts: attemptsRun, reason: lastReason },
     true,
   );
-  return false;
+  return {
+    outcome: aborted ? "aborted" : "failed",
+    widget: "connect",
+    attemptsRun,
+    interactionsRun,
+    reason: lastReason,
+  };
+}
+
+export async function solveConnectOrderCaptchaDetailed(
+  page: Page,
+  options: BaxiaSolverOptions = {},
+): Promise<DetailedCaptchaSolveResult> {
+  const detected = await findVisibleLocator(page, CONNECT_CAPTCHA_SELECTORS);
+  if (!detected) return noChallengeResult("connect");
+  return withCaptchaMouseLock(() =>
+    solveConnectOrderUnlocked(page, options, detected),
+  );
 }
 
 export async function solveConnectOrderCaptcha(
   page: Page,
   options: BaxiaSolverOptions = {},
 ): Promise<boolean> {
-  const detected = await findVisibleLocator(page, CONNECT_CAPTCHA_SELECTORS);
-  if (!detected) return false;
-  return withCaptchaMouseLock(() =>
-    solveConnectOrderUnlocked(page, options, detected),
+  return (
+    (await solveConnectOrderCaptchaDetailed(page, options)).outcome ===
+    "solved"
   );
 }
 
@@ -1723,9 +1931,11 @@ export async function solveVisibleCaptcha(
       ALIYUN_WAF_BLOCK_SELECTORS,
     );
     if (aliyunDetected) {
-      return await withCaptchaMouseLock(() =>
-        solveAliyunWafCaptchaUnlocked(page, options, aliyunDetected),
-      );
+      return (
+        await withCaptchaMouseLock(() =>
+          solveAliyunWafCaptchaUnlocked(page, options, aliyunDetected),
+        )
+      ).outcome === "solved";
     }
 
     const connectDetected = await findVisibleLocator(
@@ -1733,20 +1943,24 @@ export async function solveVisibleCaptcha(
       CONNECT_CAPTCHA_SELECTORS,
     );
     if (connectDetected) {
-      return await withCaptchaMouseLock(() =>
-        solveConnectOrderUnlocked(page, options, connectDetected),
-      );
+      return (
+        await withCaptchaMouseLock(() =>
+          solveConnectOrderUnlocked(page, options, connectDetected),
+        )
+      ).outcome === "solved";
     }
 
     const baxiaDetected = await detectBaxiaChallenge(page, 0);
     if (baxiaDetected) {
-      return await withCaptchaMouseLock(() =>
-        solveBaxiaCaptchaUnlocked(
-          page,
-          { ...options, waitForMs: 0 },
-          baxiaDetected,
-        ),
-      );
+      return (
+        await withCaptchaMouseLock(() =>
+          solveBaxiaCaptchaUnlocked(
+            page,
+            { ...options, waitForMs: 0 },
+            baxiaDetected,
+          ),
+        )
+      ).outcome === "solved";
     }
 
     if (Date.now() >= deadline) break;
@@ -1928,14 +2142,23 @@ async function withCaptchaMouseLock<T>(fn: () => Promise<T>): Promise<T> {
  * directly in the page. It does not capture screenshots, HTML, cookies, or
  * challenge tokens.
  */
+export async function solveBaxiaCaptchaDetailed(
+  page: Page,
+  options: BaxiaSolverOptions = {},
+): Promise<DetailedCaptchaSolveResult> {
+  // One physical mouse per browser: with concurrent relay streams on one page
+  // two watchers could interleave drag events and break each other's slider.
+  // Serialize the whole solve (upstream captcha-solver uses the same lock).
+  return await withCaptchaMouseLock(() =>
+    solveBaxiaCaptchaUnlocked(page, options),
+  );
+}
+
 export async function solveBaxiaCaptcha(
   page: Page,
   options: BaxiaSolverOptions = {},
 ): Promise<boolean> {
-  // One physical mouse per browser: with concurrent relay streams on one page
-  // two watchers could interleave drag events and break each other's slider.
-  // Serialize the whole solve (upstream captcha-solver uses the same lock).
-  return await withCaptchaMouseLock(() => solveBaxiaCaptchaUnlocked(page, options));
+  return (await solveBaxiaCaptchaDetailed(page, options)).outcome === "solved";
 }
 
 async function solveBaxiaCaptchaUnlocked(
@@ -1946,7 +2169,7 @@ async function solveBaxiaCaptchaUnlocked(
     contentLocator: Locator;
     target: BaxiaChallengeTarget;
   } | null,
-): Promise<boolean> {
+): Promise<DetailedCaptchaSolveResult> {
   const waitForMs = Math.max(0, options.waitForMs ?? 0);
   const maxAttempts = Math.max(
     1,
@@ -1964,7 +2187,7 @@ async function solveBaxiaCaptchaUnlocked(
 
   const detected =
     preDetected ?? (await detectBaxiaChallenge(page, waitForMs));
-  if (!detected) return false;
+  if (!detected) return noChallengeResult("baxia");
 
   const scope = detected.target.iframeSelector ? "iframe" : "top_level";
   let lastGeometry: { track?: number; slider?: number; distance?: number } = {};
@@ -1993,12 +2216,26 @@ async function solveBaxiaCaptchaUnlocked(
     : null;
   let sliderFoundReported = false;
   let sliderMissingReported = false;
+  let attemptsRun = 0;
+  let interactionsRun = 0;
+  let aborted = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (typeof page.isClosed === "function" && page.isClosed()) {
       lastReason = "page_closed";
+      aborted = true;
       break;
     }
+    attemptsRun = attempt;
+    if (!hasInteractionMargin(options.deadlineMs, settleMs, DRAG_MARGIN_MS)) {
+      lastReason = "deadline_exceeded";
+      aborted = true;
+      break;
+    }
+    const attemptSliderTimeout = Math.max(
+      100,
+      clampToDeadline(sliderTimeoutMs, options.deadlineMs),
+    );
     let stage = "slider_wait";
     try {
       const frame: BaxiaLocatorContext = frameSelector
@@ -2021,7 +2258,10 @@ async function solveBaxiaCaptchaUnlocked(
           typeof (page as { reload?: unknown }).reload === "function"
         ) {
           await page
-            .reload({ waitUntil: "domcontentloaded", timeout: sliderTimeoutMs })
+            .reload({
+              waitUntil: "domcontentloaded",
+              timeout: attemptSliderTimeout,
+            })
             .catch(() => {});
           await sleep(500);
         }
@@ -2041,7 +2281,7 @@ async function solveBaxiaCaptchaUnlocked(
           const found = await waitForIframeSliderOrPuzzle(
             frame,
             slider,
-            sliderTimeoutMs,
+            attemptSliderTimeout,
           );
           if (found.kind === "puzzle") {
             const childFrame = await resolveChallengeFrame(
@@ -2095,7 +2335,10 @@ async function solveBaxiaCaptchaUnlocked(
           .first();
 
         if (!sliderFoundReported) {
-          await unified.waitFor({ state: "visible", timeout: sliderTimeoutMs });
+          await unified.waitFor({
+            state: "visible",
+            timeout: attemptSliderTimeout,
+          });
         }
 
         if (await isVisible(aliyunSlider)) {
@@ -2112,13 +2355,17 @@ async function solveBaxiaCaptchaUnlocked(
       }
 
       stage = "geometry";
-      const sliderBox = await slider.boundingBox({ timeout: sliderTimeoutMs });
+      const sliderBox = await slider.boundingBox({
+        timeout: attemptSliderTimeout,
+      });
       if (!sliderBox) {
         lastReason = "bounds_unavailable";
         logBaxiaCaptcha("attempt_bounds_unavailable", { attempt });
       } else {
         const track = frame.locator(BAXIA_TRACK_SELECTOR);
-        const trackBox = await track.boundingBox({ timeout: sliderTimeoutMs });
+        const trackBox = await track.boundingBox({
+          timeout: attemptSliderTimeout,
+        });
         const trackWidth = trackBox?.width ?? 300;
         const dragDistance = Math.max(0, trackWidth - sliderBox.width);
         lastGeometry = {
@@ -2133,6 +2380,7 @@ async function solveBaxiaCaptchaUnlocked(
 
         if (dragDistance > 0) {
           stage = "drag";
+          interactionsRun++;
           await humanDrag(
             page,
             sliderBox.x + sliderBox.width / 2,
@@ -2151,7 +2399,7 @@ async function solveBaxiaCaptchaUnlocked(
           detected.dialogLocator,
           detected.contentLocator,
           frame,
-          settleMs,
+          clampToDeadline(settleMs, options.deadlineMs),
         )
       ) {
         logBaxiaCaptcha(
@@ -2163,7 +2411,13 @@ async function solveBaxiaCaptchaUnlocked(
           },
           true,
         );
-        return true;
+        return {
+          outcome: "solved",
+          widget: "baxia",
+          attemptsRun,
+          interactionsRun,
+          reason: lastReason,
+        };
       }
 
       lastReason = "not_solved";
@@ -2189,12 +2443,13 @@ async function solveBaxiaCaptchaUnlocked(
         detail,
       });
       if (/has been closed|page closed|target closed/i.test(detail)) {
+        aborted = true;
         break;
       }
     }
 
     if (attempt < maxAttempts && retryDelayMs > 0) {
-      await sleep(retryDelayMs);
+      await sleep(clampToDeadline(retryDelayMs, options.deadlineMs));
     }
   }
 
@@ -2206,26 +2461,57 @@ async function solveBaxiaCaptchaUnlocked(
     "solve_failed",
     {
       scope,
-      attempts: maxAttempts,
+      attempts: attemptsRun,
       reason: lastReason,
       stage: lastStage,
       detail: lastDetail || lastReason,
     },
     true,
   );
-  return false;
+  return {
+    outcome: aborted ? "aborted" : "failed",
+    widget: "baxia",
+    attemptsRun,
+    interactionsRun,
+    reason: lastReason,
+  };
+}
+
+export type BaxiaCaptchaWatcherStatus =
+  | "solved"
+  | "exhausted"
+  | "stopped"
+  | "timeout"
+  | "closed";
+
+export interface BaxiaCaptchaWatcherResult {
+  status: BaxiaCaptchaWatcherStatus;
+  /** Detected-failure cycles with real interactions (budget counter). */
+  cycles: number;
+  attempts: number;
+  interactions: number;
+  lastReason?: string;
 }
 
 export interface BaxiaCaptchaWatcher {
   stop(): void;
   promise: Promise<boolean>;
+  result: Promise<BaxiaCaptchaWatcherResult>;
 }
+
+const WATCHER_MAX_NOT_READY_CYCLES = 3;
 
 /**
  * Watch for a challenge that appears while a browser fetch is still waiting
  * for response metadata. The watcher intentionally does not hold the account
  * page mutex: the browser-side fetch already returned from page.evaluate and
  * the page must remain interactive while the challenge is displayed.
+ *
+ * Failure budget: cycles that detected a challenge and interacted count
+ * toward maxCycles (default 2); no_challenge polls never count, and cycles
+ * that never got to interact (widget not ready) have their own small cap.
+ * Exhaustion is reported via `result` so callers can rotate the account
+ * immediately instead of waiting out the whole metadata deadline.
  */
 export function startBaxiaCaptchaWatcher(
   page: Page,
@@ -2234,31 +2520,95 @@ export function startBaxiaCaptchaWatcher(
 ): BaxiaCaptchaWatcher {
   let stopped = false;
   const deadline = Date.now() + Math.max(0, timeoutMs);
+  const maxCycles = Math.max(
+    1,
+    Math.min(5, Math.floor(options.maxCycles ?? 2) || 2),
+  );
+  const isClosed = (): boolean =>
+    typeof page.isClosed === "function" && page.isClosed();
 
-  const promise = (async (): Promise<boolean> => {
+  const result = (async (): Promise<BaxiaCaptchaWatcherResult> => {
+    let failedCycles = 0;
+    let notReadyCycles = 0;
+    let attempts = 0;
+    let interactions = 0;
+    let lastReason: string | undefined;
+    let status: BaxiaCaptchaWatcherStatus | undefined;
+
     while (!stopped && Date.now() < deadline) {
+      let cycleSpacingMs = 250;
       try {
-        if (page.isClosed()) break;
-        const solved = await solveBaxiaCaptcha(page, {
+        if (isClosed()) {
+          status = "closed";
+          break;
+        }
+        const detailed = await solveBaxiaCaptchaDetailed(page, {
           ...options,
           waitForMs: 0,
+          deadlineMs: deadline,
         });
-        if (solved) return true;
+        attempts += detailed.attemptsRun;
+        interactions += detailed.interactionsRun;
+        if (detailed.reason) lastReason = detailed.reason;
+        if (detailed.outcome === "solved") {
+          status = "solved";
+          break;
+        }
+        if (detailed.outcome === "aborted") {
+          status = isClosed() ? "closed" : "timeout";
+          break;
+        }
+        if (detailed.outcome === "failed") {
+          if (detailed.interactionsRun > 0) {
+            failedCycles++;
+            notReadyCycles = 0;
+          } else {
+            notReadyCycles++;
+          }
+          if (
+            failedCycles >= maxCycles ||
+            notReadyCycles >= WATCHER_MAX_NOT_READY_CYCLES
+          ) {
+            status = "exhausted";
+            logBaxiaCaptcha(
+              "watcher_exhausted",
+              {
+                cycles: failedCycles,
+                attempts,
+                interactions,
+                reason: lastReason ?? "unknown",
+              },
+              true,
+            );
+            break;
+          }
+          cycleSpacingMs = Math.max(
+            250,
+            options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+          );
+        }
       } catch {
         // A page reset/close is handled by the owning browser request.
+        if (isClosed()) {
+          status = "closed";
+          break;
+        }
       }
 
       if (!stopped && Date.now() < deadline) {
-        await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+        await sleep(Math.min(cycleSpacingMs, Math.max(1, deadline - Date.now())));
       }
     }
-    return false;
+
+    status ??= stopped ? "stopped" : "timeout";
+    return { status, cycles: failedCycles, attempts, interactions, lastReason };
   })();
 
   return {
     stop: () => {
       stopped = true;
     },
-    promise,
+    promise: result.then((r) => r.status === "solved"),
+    result,
   };
 }

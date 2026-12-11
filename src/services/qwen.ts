@@ -1881,6 +1881,26 @@ async function createQwenBrowserResponse(
             }
           })
           .catch(() => undefined);
+        // Watcher exhausted its detected-failure budget with real drags/clicks
+        // performed: fail fast as a typed WAF challenge so account rotation
+        // applies cooldown/quarantine, instead of waiting out the metadata
+        // deadline and surfacing a generic network timeout (which rotates
+        // without any WAF cooldown). Never fires on no-challenge timeouts.
+        void captchaWatcher.result
+          .then((watcherResult) => {
+            if (
+              watcherResult.status !== "exhausted" ||
+              watcherResult.interactions <= 0
+            ) {
+              return;
+            }
+            reject(
+              new WafChallengeError(
+                "Qwen anti-bot captcha challenge could not be cleared after repeated attempts; rotating account.",
+              ),
+            );
+          })
+          .catch(() => undefined);
       }
     });
 
@@ -3719,6 +3739,11 @@ async function createQwenStreamInternal(
 
     let captchaMetadataRetryAttempted = false;
     const throwFetchCompletionError = (error: unknown): never => {
+      // Typed WAF challenges keep their identity so the retry policy applies
+      // anti-bot handling (cooldown/quarantine + rotation), not network retry.
+      if (error instanceof WafChallengeError) {
+        throw withCreatedChatMetadata(error);
+      }
       const errorMsg = error instanceof Error ? error.message : String(error);
       // Treat network errors (fetch failed, timeout, DNS, first-byte stall,
       // etc.) as retryable so account rotation kicks in instead of a terminal
