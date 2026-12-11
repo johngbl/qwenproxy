@@ -14,6 +14,8 @@ export const ANSI = {
   cursorHome: "\x1b[H",
   hideCursor: "\x1b[?25l",
   showCursor: "\x1b[?25h",
+  disableWrap: "\x1b[?7l",
+  enableWrap: "\x1b[?7h",
   enterAltScreen: "\x1b[?1049h",
   exitAltScreen: "\x1b[?1049l",
   enableMouse: "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h",
@@ -201,6 +203,10 @@ function singleGraphemeWidth(segment: string): number {
     (code >= 0xfe00 && code <= 0xfe0f && segment.length === 1)
   ) {
     return 0;
+  }
+  // Text presentation selector (VS15) forces narrow 1-column rendering
+  if (segment.includes("\ufe0e")) {
+    return 1;
   }
   // Graphemes containing variation selector 16 (emoji presentation)
   if (segment.includes("\ufe0f")) {

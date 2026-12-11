@@ -1965,3 +1965,99 @@ test("TUI AccountsView: scroll viewport gracefully navigates 50+ accounts withou
   assert.ok(fullTextScrolled.includes("user41@domain.com"));
   assert.ok(!fullTextScrolled.includes("user1@domain.com"));
 });
+
+test("TUI LogsView: normalizes emojis and aligns scrollbar + borders across all rows", async () => {
+  resetTuiSettingsCacheForTests();
+  const { LogsView, sanitizeLogMessageForTui } = await import("../tui/views/logs-view.ts");
+  const { ServerManager } = await import("../tui/server-manager.ts");
+
+  assert.equal(sanitizeLogMessageForTui("🚪 [Captcha] challenge_opened"), "[Captcha] challenge_opened");
+  assert.equal(sanitizeLogMessageForTui("❌ [Chat] Request failed"), "✕ [Chat] Request failed");
+  assert.equal(sanitizeLogMessageForTui("⏱️  [AccountManager] Cooldown set"), "~ [AccountManager] Cooldown set");
+  assert.equal(sanitizeLogMessageForTui("⚠️  [WafIsolation] Hard block"), "! [WafIsolation] Hard block");
+  assert.equal(sanitizeLogMessageForTui("⚡ [Playwright] Restored headers"), "* [Playwright] Restored headers");
+  assert.equal(sanitizeLogMessageForTui("🔄 [Chat] WAF challenge retrying"), "↻ [Chat] WAF challenge retrying");
+
+  const sm = ServerManager.getInstance();
+  sm.clearLogs();
+  const sampleMsgs = [
+    "🚪 [Captcha] challenge_opened | source=\"response_body\"",
+    "[Mutex:playwright:4ae39f05] TIMEOUT key=init:4ae39f05 waited=120000ms heldBy=headers",
+    "❌ [Chat] Request failed | 9w30ecpsyx | waf_challenge | Qwen returned an anti-bot challenge instead of an SSE response.",
+    "⏱️ [AccountManager] Cooldown set | f1cb4f81-8b3a | reason=WafChallenge | 120s",
+    "🔄 [Chat] WAF challenge on 9w30ecpsyx; retrying on ar6e1g0z23",
+    "⚡ [Playwright] Restored anti-bot headers from database for ar6e1g0z23 (age: 16m, bypassed UI typing)",
+    "⚠️ [Chat] WAF challenge retries exhausted | emeraldchimera374261 | no further rotation",
+    "📥 [Chat] Incoming | req=868f71ff | qwen3.8-max | 63 msg(s) | stream=false | 21 tool(s)",
+  ];
+  for (let repeat = 0; repeat < 3; repeat++) {
+    for (const msg of sampleMsgs) {
+      (sm as any).logEntries.push({
+        time: "13:13:45",
+        level: msg.startsWith("📥") || msg.startsWith("⏱️") || msg.startsWith("⚡") ? "INFO" : "WARN",
+        message: msg,
+      });
+    }
+  }
+
+  const view = new LogsView();
+  (view as any).selectedLogIndex = (sm as any).logEntries.length - 1;
+  const width = 100;
+  const height = 16;
+  const rendered = view.render(width, height);
+  assert.equal(rendered.length, height);
+
+  for (let rowIdx = 0; rowIdx < rendered.length; rowIdx++) {
+    const plain = stripAnsi(rendered[rowIdx]);
+    assert.equal(
+      stringWidth(plain),
+      width,
+      `Row ${rowIdx} visual width mismatch: ${JSON.stringify(plain)}`,
+    );
+    assert.equal(
+      /[\ufe0f\p{Extended_Pictographic}]/u.test(plain),
+      false,
+      `Row ${rowIdx} must not contain raw variable-width emojis: ${plain}`,
+    );
+    // Log content rows (top border=0, 2 blank margins=1..2, bottom border=height-1)
+    if (rowIdx >= 3 && rowIdx < height - 1) {
+      assert.equal(plain.startsWith("│"), true);
+      assert.equal(plain.endsWith("│"), true);
+      const scrollCell = Array.from(plain)[plain.length - 2];
+      assert.ok(
+        scrollCell === "│" || scrollCell === "█",
+        `Row ${rowIdx} scrollbar must align at exact penultimate cell, got ${JSON.stringify(scrollCell)}`,
+      );
+    }
+  }
+
+  // Raw clipboard copy must preserve original emojis untouched
+  (view as any).copyLogs(false);
+  assert.ok(getClipboardText().includes("🚪 [Captcha]"));
+});
+
+test("TUI Screen & Theme: disables auto-wrap on start/stop and bounds rows to terminal cols", async () => {
+  const { Screen } = await import("../tui/screen.ts");
+  assert.equal(ANSI.disableWrap, "\x1b[?7l");
+  assert.equal(ANSI.enableWrap, "\x1b[?7h");
+  assert.equal(stringWidth("⚠\ufe0e"), 1);
+
+  const screen = new Screen();
+  (screen as any).active = true;
+  (screen as any).getSize = () => ({ cols: 80, rows: 20 });
+  const writes: string[] = [];
+  const origWrite = process.stdout.write;
+  process.stdout.write = ((chunk: any) => {
+    writes.push(String(chunk));
+    return true;
+  }) as any;
+  try {
+    screen.render(["x".repeat(120)]);
+    const renderedRows = (screen as any).prevRenderedRows as string[];
+    assert.equal(renderedRows.length, 20);
+    assert.equal(stringWidth(stripAnsi(renderedRows[0])), 80);
+  } finally {
+    process.stdout.write = origWrite;
+    (screen as any).active = false;
+  }
+});

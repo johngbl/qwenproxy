@@ -10,6 +10,29 @@ import { theme, drawBox, stringWidth, truncate, pad, stripAnsi, setClipboardText
 import { ServerManager } from "../server-manager.ts";
 import { loadTuiSettings, saveTuiSettings } from "../settings.ts";
 import { getServerLogFilePath, isRunningUnderNodeTest } from "../../core/paths.ts";
+const TUI_EMOJI_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/✅/g, "✓"],
+  [/❌/g, "✕"],
+  [/⚠️?/g, "!"],
+  [/🔄/g, "↻"],
+  [/⏱️?/g, "~"],
+  [/⚡/g, "*"],
+];
+
+/**
+ * Normalizes log messages for fixed-width TUI rendering by replacing status
+ * emojis with strict 1-column BMP glyphs and stripping pictographic emojis
+ * whose terminal cell width varies across VTE / macOS / Windows emulators.
+ */
+export function sanitizeLogMessageForTui(message: string): string {
+  let out = String(message ?? "").replace(/[\r\n]+/g, " ").replace(/\t/g, "  ");
+  for (const [pattern, replacement] of TUI_EMOJI_REPLACEMENTS) {
+    out = out.replace(pattern, replacement);
+  }
+  out = out.replace(/[\uFE00-\uFE0F\u200B-\u200D\u20E3\p{Extended_Pictographic}]/gu, "");
+  return out.replace(/ {2,}/g, " ").trim();
+}
+
 export class LogsView implements TuiView {
   public readonly id = "logs";
   public readonly title = "Logs";
@@ -313,7 +336,6 @@ export class LogsView implements TuiView {
   public render(width: number, height: number): string[] {
     const rawEntries = ServerManager.getInstance().getLogEntries(this.filter);
     const contentH = Math.max(8, height);
-    const innerW = width - 4;
 
     // Filter Chips in Top Title
     const allChip =
@@ -386,6 +408,7 @@ export class LogsView implements TuiView {
     // Lines 0 and 1 are empty breathing margin between filter chips and logs
     const finalRows: string[] = ["", ""];
     const boxInnerW = Math.max(1, width - 2);
+    const maxRowContentW = hasScrollbar ? Math.max(1, boxInnerW - 1) : boxInnerW;
 
     if (total === 0) {
       finalRows.push("");
@@ -403,6 +426,7 @@ export class LogsView implements TuiView {
         if (r < visibleEntries.length) {
           const actualIdx = startIndex + r;
           const entry = visibleEntries[r];
+          const isSelected = this.selectedLogIndex === actualIdx;
           let formattedLine = "";
           if (entry && entry.message && entry.message.trim()) {
             let tag = theme.dim("[INFO]");
@@ -413,17 +437,19 @@ export class LogsView implements TuiView {
             }
 
             const prefix = `${theme.dim(entry.time)} ${tag} `;
-            const prefixW = 16;
-            const maxMsgW = Math.max(20, innerW - prefixW - 4);
-            const truncatedMsg = truncate(entry.message, maxMsgW);
+            const prefixW = stringWidth(prefix);
+            const leadW = isSelected ? 3 : 2; // "▸  " (3 with trailing space) or "  " (2)
+            const maxMsgW = Math.max(8, maxRowContentW - leadW - prefixW);
+            const cleanMsg = sanitizeLogMessageForTui(entry.message);
+            const truncatedMsg = truncate(cleanMsg, maxMsgW);
             formattedLine = `${prefix}${truncatedMsg}`;
           }
 
-          let styledText = formattedLine;
-          if (this.selectedLogIndex === actualIdx) {
-            styledText = theme.bgSelected(`▸ ${stripAnsi(formattedLine)} `);
-          } else {
-            styledText = `  ${formattedLine}`;
+          let styledText = isSelected
+            ? theme.bgSelected(`▸ ${stripAnsi(formattedLine)} `)
+            : `  ${formattedLine}`;
+          if (stringWidth(styledText) > maxRowContentW) {
+            styledText = truncate(styledText, maxRowContentW);
           }
 
           if (hasScrollbar) {
@@ -437,7 +463,7 @@ export class LogsView implements TuiView {
             } else {
               scrollChar = isHighlighted ? theme.cyan("│") : theme.dark("│");
             }
-            const padded = pad(styledText, boxInnerW - 1);
+            const padded = pad(styledText, maxRowContentW);
             finalRows.push(`${padded}${scrollChar}`);
           } else {
             finalRows.push(styledText);

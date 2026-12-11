@@ -781,6 +781,15 @@ test("captureQwenHeaders does not force UI re-login when silent token refresh su
   }
 });
 
+test("getStealthScript skips Aliyun captcha and punish frame URLs to avoid FeiLin freeze", async () => {
+  const { getStealthScript } = await import("../services/playwright.ts");
+  const { getFingerprintProfile } = await import("../services/fingerprint.ts");
+  const script = getStealthScript(getFingerprintProfile("test-stealth-captcha-guard"));
+  assert.equal(script.includes("captcha-open"), true);
+  assert.equal(script.includes("aliyuncs"), true);
+  assert.equal(script.includes("_____tmd_____"), true);
+});
+
 test("captureQwenHeaders diagnoses a failing /api/v2/chats/new instead of timing out blind", async () => {
   const { captureQwenHeaders } = await import("../services/playwright.ts");
 
@@ -985,4 +994,268 @@ test("collectCaptureStuckDiagnostics surfaces visible onboarding modal text and 
     if (prevLoc === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLoc;
   }
+});
+
+test("isPageLoggedIn authenticates via auth.qwen.ai/api/v2/auths/ when /api/v1/auths/ returns 401 and rejects visible guest UI", async () => {
+  const { isPageLoggedIn } = await import("../services/playwright.ts");
+  const prevDoc = (globalThis as any).document;
+  const prevWin = (globalThis as any).window;
+  const prevStorage = (globalThis as any).localStorage;
+  const prevFetch = globalThis.fetch;
+
+  let controls: any[] = [];
+  let v1AuthResponse: any = { status: 401, json: async () => ({ detail: "Unauthorized" }) };
+  let v2AuthResponse: any = {
+    status: 200,
+    json: async () => ({
+      success: true,
+      data: { id: "user-1", email: "user@example.com", name: "QwenUser" },
+    }),
+  };
+
+  (globalThis as any).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+  (globalThis as any).window = {
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  };
+  (globalThis as any).document = {
+    cookie: "",
+    querySelectorAll: () => controls,
+  };
+  globalThis.fetch = (async (input: any) => {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.includes("auth.qwen.ai/api/v2/auths/")) {
+      return v2AuthResponse;
+    }
+    if (url.includes("/api/v1/auths/")) {
+      return v1AuthResponse;
+    }
+    if (url.includes("/api/v2/users/user/settings")) {
+      return { status: 200, json: async () => ({ success: true }) } as any;
+    }
+    return { status: 404, json: async () => ({}) } as any;
+  }) as any;
+
+  try {
+    const fakePage = {
+      isClosed: () => false,
+      url: () => "https://chat.qwen.ai/",
+      evaluate: async (fn: any) => fn(),
+    } as any;
+
+    // 1. Authenticated UI + v2/auths/ 200 while /api/v1/auths/ returns 401 -> true
+    controls = [{ innerText: "Novo chat", getClientRects: () => [{}] }];
+    assert.equal(await isPageLoggedIn(fakePage, 3000), true);
+
+    // 2. Visible Guest UI ("Fazer login" + "Inscrever-se") on / -> false even if API succeeds
+    controls = [
+      { innerText: "Fazer login", getClientRects: () => [{}] },
+      { innerText: "Inscrever-se", getClientRects: () => [{}] },
+    ];
+    assert.equal(await isPageLoggedIn(fakePage, 3000), false);
+
+    // 3. v2/auths/ returns HTTP 200 with { success: false } and v1 returns 401 -> false
+    controls = [];
+    v2AuthResponse = {
+      status: 200,
+      json: async () => ({
+        success: false,
+        data: { code: "Unauthorized", details: "401 Unauthorized" },
+      }),
+    };
+    assert.equal(await isPageLoggedIn(fakePage, 3000), false);
+
+    // 4. Same-origin /api/v1/auths/ 200 confirms user even when v2 returns Unauthorized
+    v1AuthResponse = {
+      status: 200,
+      json: async () => ({ id: "user-1", email: "user@example.com", name: "QwenUser" }),
+    };
+    assert.equal(await isPageLoggedIn(fakePage, 3000), true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWin;
+    if (prevStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = prevStorage;
+  }
+});
+
+test("collectCaptureStuckDiagnostics does not use broad [class*='age' i] selector that matches page/message wrappers", async () => {
+  const { collectCaptureStuckDiagnostics } = await import(
+    "../services/playwright.ts"
+  );
+  const prevDoc = (globalThis as any).document;
+  const prevWin = (globalThis as any).window;
+  const prevLoc = (globalThis as any).location;
+  let capturedModalSelector = "";
+
+  (globalThis as any).document = {
+    title: "Qwen",
+    querySelectorAll: (sel: string) => {
+      capturedModalSelector = sel;
+      return [];
+    },
+    querySelector: () => null,
+  };
+  (globalThis as any).window = {
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  };
+  (globalThis as any).location = { pathname: "/" };
+
+  try {
+    const page = { evaluate: async (fn: any) => fn() } as any;
+    await collectCaptureStuckDiagnostics(page);
+    assert.equal(capturedModalSelector.includes('[class*="age" i]'), false);
+    assert.equal(capturedModalSelector.includes('[class*="age-confirm" i]'), true);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWin;
+    if (prevLoc === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLoc;
+  }
+});
+
+test("captureQwenHeaders reloads home page after silent token refresh on non-auth URL", async () => {
+  const {
+    captureQwenHeaders,
+    registerPlaywrightAccountForTests,
+    unregisterPlaywrightAccountForTests,
+    resetRefreshTokenBackoffForTests,
+  } = await import("../services/playwright.ts");
+  const { saveAuthSession, deleteAuthSession } = await import("../core/database.ts");
+
+  const accountId = "test-header-reload-after-refresh-" + Date.now();
+  const headerPayload = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+  const validExpPayload = Buffer.from(
+    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 900 }),
+  ).toString("base64url");
+  const refreshedJwt = `${headerPayload}.${validExpPayload}.sig`;
+
+  saveAuthSession(accountId, {
+    cookie: "token=expired",
+    userAgent: "Mozilla/5.0",
+    bxV: "2.5.36",
+    refreshToken: "refresh-secret-token",
+    tokenExpiresAt: Math.floor(Date.now() / 1000) - 60,
+    capturedAt: Date.now(),
+  });
+
+  let routeHandler: ((route: any, request: any) => Promise<void>) | undefined;
+  const gotoUrls: string[] = [];
+  let reloadedAfterRefresh = false;
+
+  const inputLoc = {
+    first: () => inputLoc,
+    waitFor: async () => undefined,
+    focus: async () => {},
+  };
+  const invisibleLoc = {
+    first: () => invisibleLoc,
+    isVisible: async () => false,
+    waitFor: async () => undefined,
+  };
+
+  const mockPage: any = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    route: async (_pat: string, handler: any) => {
+      routeHandler = handler;
+    },
+    unroute: async () => {},
+    goto: async (u: string) => {
+      gotoUrls.push(u);
+      if (gotoUrls.length >= 1) reloadedAfterRefresh = true;
+    },
+    locator: (sel: string) => (sel.includes("textarea") ? inputLoc : invisibleLoc),
+    frameLocator: () => ({ locator: () => invisibleLoc }),
+    focus: async () => {},
+    fill: async () => {},
+    type: async () => {},
+    $: async () => null,
+    context: () => ({
+      cookies: async () => [
+        { name: "refresh_token", value: "refresh-secret-token", domain: ".qwen.ai", path: "/" },
+      ],
+      addCookies: async () => {},
+    }),
+    evaluate: async (fn: any, arg?: any) => {
+      const fnStr = String(fn);
+      if (fnStr.includes("/api/v1/auths/")) return false;
+      if (fnStr.includes("auths/refresh")) return await fn(arg);
+      return undefined;
+    },
+    keyboard: {
+      press: async () => {
+        if (reloadedAfterRefresh && routeHandler) {
+          await routeHandler(
+            { abort: async () => {}, continue: async () => {} },
+            {
+              headers: () => ({
+                cookie: `token=${refreshedJwt}`,
+                "user-agent": "Mozilla/5.0",
+                "bx-v": "2.5.36",
+              }),
+              postData: () => null,
+            },
+          );
+        }
+      },
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  const origStorage = (globalThis as any).localStorage;
+  const memStore = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => memStore.get(k) ?? null,
+    setItem: (k: string, v: string) => memStore.set(k, String(v)),
+    removeItem: (k: string) => memStore.delete(k),
+  };
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.includes("auths/refresh")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          token: refreshedJwt,
+          refresh_token: "refresh-secret-token",
+          data: { token: refreshedJwt, refresh_token: "refresh-secret-token" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return origFetch(input, init);
+  }) as any;
+
+  registerPlaywrightAccountForTests(accountId, mockPage, Date.now());
+  try {
+    await captureQwenHeaders(accountId, mockPage, 10_000, 40);
+    assert.ok(
+      gotoUrls.some((u) => u.includes("chat.qwen.ai")),
+      "silentRefresh.success on url=/ must reload chat.qwen.ai so React exits Guest UI",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = origStorage;
+    resetRefreshTokenBackoffForTests();
+    unregisterPlaywrightAccountForTests(accountId);
+    deleteAuthSession(accountId);
+  }
+});
+
+test("getStealthScript skips Aliyun captcha and punish frame URLs to avoid FeiLin freeze", async () => {
+  const { getStealthScript } = await import("../services/playwright.ts");
+  const { getFingerprintProfile } = await import("../services/fingerprint.ts");
+  const script = getStealthScript(getFingerprintProfile("test-stealth-captcha-guard"));
+  assert.equal(script.includes("captcha-open"), true);
+  assert.equal(script.includes("aliyuncs"), true);
+  assert.equal(script.includes("_____tmd_____"), true);
 });

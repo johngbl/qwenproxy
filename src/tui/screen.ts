@@ -4,7 +4,7 @@
 
 import readline from "node:readline";
 import fs from "node:fs";
-import { ANSI, theme, pad } from "./theme.ts";
+import { ANSI, theme, pad, truncate, stringWidth } from "./theme.ts";
 import { ServerManager } from "./server-manager.ts";
 export interface MouseInfo {
   type: "click" | "release" | "drag" | "scroll-up" | "scroll-down" | "hover";
@@ -59,6 +59,7 @@ export class Screen {
           "\x1b[2J" +
           ANSI.cursorHome +
           ANSI.hideCursor +
+          ANSI.disableWrap +
           ANSI.enableMouse +
           ANSI.setTitle("QwenProxy"),
       );
@@ -263,7 +264,8 @@ export class Screen {
     this.lastHoverTime = 0;
 
     // Restore original screen buffer, cursor, and disable all mouse tracking modes synchronously
-    const restoreSeq = ANSI.disableMouse + ANSI.exitAltScreen + ANSI.showCursor + ANSI.reset;
+    const restoreSeq =
+      ANSI.disableMouse + ANSI.enableWrap + ANSI.exitAltScreen + ANSI.showCursor + ANSI.reset;
     try {
       fs.writeSync(1, restoreSeq);
     } catch {
@@ -316,7 +318,8 @@ export class Screen {
     const currentRows: string[] = [];
     for (let r = 0; r < rows; r++) {
       const rawLine = r < lines.length ? lines[r] : "";
-      currentRows.push(pad(rawLine, cols));
+      const clipped = stringWidth(rawLine) > cols ? truncate(rawLine, cols) : rawLine;
+      currentRows.push(pad(clipped, cols));
     }
 
     let diffBuffer = "";

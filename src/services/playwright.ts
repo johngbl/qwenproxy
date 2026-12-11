@@ -391,6 +391,53 @@ export async function isPageLoggedIn(
             return false;
           }
 
+          // Reject immediately if the mounted DOM is visibly rendering Guest header controls
+          // (e.g. "Log in" + "Sign up" or "Fazer login" + "Inscrever-se"), which happens
+          // on Qwen Web 0.4.4 at url=/ when cookies/localStorage are missing or pre-refresh.
+          if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+            let hasLoginBtn = false;
+            let hasSignupBtn = false;
+            const controls = document.querySelectorAll("button, a, [role='button']");
+            for (const el of Array.from(controls)) {
+              const txt = String((el as any).innerText || el.textContent || "")
+                .trim()
+                .replace(/\s+/g, " ")
+                .toLowerCase();
+              if (!txt || txt.length > 32) continue;
+              const rects = typeof (el as any).getClientRects === "function" ? (el as any).getClientRects() : [{}];
+              if (!rects || rects.length === 0) continue;
+              if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+                try {
+                  const style = window.getComputedStyle(el);
+                  if (style && (style.display === "none" || style.visibility === "hidden")) continue;
+                } catch {}
+              }
+              if (
+                txt === "log in" ||
+                txt === "login" ||
+                txt === "sign in" ||
+                txt === "fazer login" ||
+                txt === "entrar" ||
+                txt === "iniciar sesión" ||
+                txt === "iniciar sesion" ||
+                txt === "登录"
+              ) {
+                hasLoginBtn = true;
+              } else if (
+                txt === "sign up" ||
+                txt === "signup" ||
+                txt === "inscrever-se" ||
+                txt === "criar conta" ||
+                txt === "registrarse" ||
+                txt === "regístrate" ||
+                txt === "注册"
+              ) {
+                hasSignupBtn = true;
+              }
+              if (hasLoginBtn && hasSignupBtn) return false;
+            }
+          }
+
           // In Qwen Web 0.3.26+, UI login stores the JWT in localStorage("token")
           // without setting a "token=" cookie in document.cookie. Sync it so
           // same-origin probes and context.cookies() always include it.
@@ -404,47 +451,75 @@ export async function isPageLoggedIn(
             ? { Authorization: `Bearer ${lsToken}` }
             : {};
 
-          const res = await fetch("/api/v1/auths/", {
-            method: "GET",
-            headers: authHeaders,
-            credentials: "include",
-          });
-          if (res.status !== 200) return false;
-          const json: any = await res.json().catch(() => null);
-          if (!json) return false;
-          if (json.success === false) return false;
-          if (
-            json.code &&
-            json.code !== 200 &&
-            json.code !== "200" &&
-            json.code !== 0 &&
-            json.code !== "0"
-          ) {
-            return false;
-          }
-          const user = json.data?.user || json.data || json;
-          if (!user || typeof user !== "object") return false;
-          if (user.is_guest === true || user.is_login === false) return false;
-          const hasIdentity = Boolean(
-            user.id ||
-              user.user_id ||
-              user.userId ||
-              user.email ||
-              user.name ||
-              json.data?.token ||
-              json.token ||
-              user.token,
-          );
-          if (!hasIdentity) return false;
-
-          // Check if Alibaba revoked the session upstream via same-origin settings
-          try {
-            const settingsRes = await fetch("/api/v2/users/user/settings", {
+          // Qwen Web sessions may validate on same-origin /api/v1/auths/ (e.g. direct
+          // signin JWT) or cross-origin https://auth.qwen.ai/api/v2/auths/ (browser SSO).
+          // Probe both plus /api/v2/users/user/settings concurrently (1 RTT instead of 3).
+          const [v1Settled, v2Settled, settingsSettled] = await Promise.allSettled([
+            fetch("/api/v1/auths/", {
               method: "GET",
               headers: authHeaders,
               credentials: "include",
-              signal: AbortSignal.timeout(3000),
-            });
+              signal: AbortSignal.timeout(4000),
+            }),
+            fetch("https://auth.qwen.ai/api/v2/auths/", {
+              method: "GET",
+              headers: authHeaders,
+              credentials: "include",
+              signal: AbortSignal.timeout(4000),
+            }),
+            fetch("/api/v2/users/user/settings", {
+              method: "GET",
+              headers: authHeaders,
+              credentials: "include",
+              signal: AbortSignal.timeout(4000),
+            }),
+          ]);
+
+          let confirmedIdentity = false;
+          let confirmedByV2 = false;
+          for (const settled of [v1Settled, v2Settled]) {
+            if (settled.status !== "fulfilled") continue;
+            const res = settled.value;
+            if (!res || res.status !== 200) continue;
+            const json: any = await res.json().catch(() => null);
+            if (!json) continue;
+            if (json.success === false) continue;
+            if (
+              json.code &&
+              json.code !== 200 &&
+              json.code !== "200" &&
+              json.code !== 0 &&
+              json.code !== "0"
+            ) {
+              continue;
+            }
+            const user = json.data?.user || json.data || json;
+            if (!user || typeof user !== "object") continue;
+            if (user.is_guest === true || user.is_login === false) continue;
+            const hasIdentity = Boolean(
+              user.id ||
+                user.user_id ||
+                user.userId ||
+                user.email ||
+                user.name ||
+                json.data?.token ||
+                json.token ||
+                user.token,
+            );
+            if (hasIdentity) {
+              confirmedIdentity = true;
+              if (settled === v2Settled) confirmedByV2 = true;
+              break;
+            }
+          }
+          if (!confirmedIdentity) return false;
+
+          // Check if Alibaba revoked the session upstream via same-origin settings
+          // when only legacy /api/v1/auths/ confirmed identity. After fresh v2 signin,
+          // settings may transiently return Unauthorized until auths/refresh upgrades
+          // the legacy signin JWT while auth.qwen.ai/api/v2/auths/ is already 200 OK.
+          if (!confirmedByV2 && settingsSettled.status === "fulfilled") {
+            const settingsRes = settingsSettled.value;
             if (settingsRes.status === 401 || settingsRes.status === 403) {
               return false;
             }
@@ -461,7 +536,7 @@ export async function isPageLoggedIn(
                 return false;
               }
             }
-          } catch {}
+          }
 
           // If an authenticated user object is confirmed with a real user identity,
           // the session is 100% valid and verified by upstream.
@@ -684,7 +759,7 @@ export async function collectCaptureStuckDiagnostics(
   try {
     return await page.evaluate(() => {
       const modalSelector =
-        '.ant-modal, [role="dialog"], [class*="modal" i], [class*="onboarding" i], [class*="welcome" i], [class*="age" i], [class*="terms" i], [class*="verify" i]';
+        '.ant-modal, [role="dialog"], [class*="modal" i], [class*="onboarding" i], [class*="welcome" i], [class*="age-confirm" i], [class*="age_confirm" i], [class*="age-gate" i], [class*="agegate" i], [class*="terms" i], [class*="verify" i]';
       const modals: string[] = [];
       const els = document.querySelectorAll(modalSelector);
       for (const el of els) {
@@ -833,6 +908,13 @@ export function getStealthScript(profile: FingerprintProfile): string {
   const profileJson = JSON.stringify(profile).replace(/</g, "\\u003c");
   return `
     (function() {
+      try {
+        const stealthHref = (window.location && window.location.href) || "";
+        if (/captcha-open|aliyuncs\\.com|aliyun\\.com|alicdn\\.com|_____tmd_____|\\\/punish/i.test(stealthHref)) {
+          return;
+        }
+      } catch (e) {}
+
       const PROFILE = ${profileJson};
 
       function mulberry32(seed) {
@@ -1940,6 +2022,7 @@ export async function initPlaywrightForAccount(
       // If older, inject stored auth cookies/refresh_token so the session is authenticated,
       // but let Playwright capture fresh anti-bot headers to avoid upstream WAF challenges.
       let restoredFromDb = false;
+      let pendingStorageSync: { t: string; r: string } | null = null;
       if (!options.skipHeaderCapture) {
         try {
           const { getValidAuthSession, getStoredAuthSession } = await import("../core/database.ts");
@@ -1955,17 +2038,22 @@ export async function initPlaywrightForAccount(
               }
               const tokenMatch = stored.cookie.match(/(?:^|;\s*)token=([^;]+)/);
               const rTokToSync = stored.refreshToken || "";
-              if ((tokenMatch || rTokToSync) && !acctPage.isClosed()) {
+              if (tokenMatch || rTokToSync) {
                 const tok = tokenMatch ? decodeURIComponent(tokenMatch[1].trim()) : "";
-                await acctPage.evaluate(({ t, r }) => {
-                  try {
-                    if (t) {
-                      localStorage.setItem("token", t);
-                      document.cookie = `token=${encodeURIComponent(t)}; path=/; domain=.qwen.ai; max-age=31536000`;
-                    }
-                    if (r) localStorage.setItem("refresh_token", r);
-                  } catch {}
-                }, { t: tok, r: rTokToSync }).catch(() => {});
+                pendingStorageSync = { t: tok, r: rTokToSync };
+                // Only write localStorage when already on the Qwen origin; about:blank throws SecurityError.
+                if (!acctPage.isClosed() && acctPage.url().startsWith(qwenOrigin())) {
+                  await acctPage.evaluate(({ t, r }) => {
+                    try {
+                      if (t) {
+                        localStorage.setItem("token", t);
+                        document.cookie = `token=${encodeURIComponent(t)}; path=/; domain=.qwen.ai; max-age=31536000`;
+                      }
+                      if (r) localStorage.setItem("refresh_token", r);
+                    } catch {}
+                  }, pendingStorageSync).catch(() => {});
+                  pendingStorageSync = null;
+                }
               }
             } catch {}
           }
@@ -2040,6 +2128,13 @@ export async function initPlaywrightForAccount(
               console.log(
                 `⚡ [Playwright] Silently refreshed expired token restored from DB for ${maskEmail(account.email)}`,
               );
+              if (!acctPage.isClosed()) {
+                await acctPage.goto(qwenUrl("/"), {
+                  waitUntil: "domcontentloaded",
+                  timeout: Math.min(config.timeouts.navigation, 20_000),
+                }).catch(() => {});
+                await sleep(200);
+              }
             }
           } catch (err: any) {
             console.warn(
@@ -2069,16 +2164,57 @@ export async function initPlaywrightForAccount(
         }
       }
 
-      // Initial navigation to chat home
+      // Initial navigation to chat home and real session/guest verification.
+      // If loginToQwen just ran and already placed acctPage on chat home, avoid a
+      // duplicate goto("/") that can trigger AliyunCaptcha mid-hydration.
       try {
-        await acctPage.goto(qwenUrl("/"), {
-          waitUntil: "domcontentloaded",
-          timeout: config.timeouts.navigation,
-        });
-        await sleep(1500);
+        const preNavUrl = acctPage.isClosed() ? "" : acctPage.url();
+        const needsHomeNav =
+          !initialLoginAttempted ||
+          !preNavUrl.startsWith(qwenOrigin()) ||
+          preNavUrl.includes("/auth") ||
+          preNavUrl.includes("/login");
+        if (needsHomeNav) {
+          await acctPage.goto(qwenUrl("/"), {
+            waitUntil: "domcontentloaded",
+            timeout: config.timeouts.navigation,
+          });
+          await sleep(1500);
+        }
+        if (pendingStorageSync && !acctPage.isClosed() && acctPage.url().startsWith(qwenOrigin())) {
+          await acctPage.evaluate(({ t, r }) => {
+            try {
+              if (t && !localStorage.getItem("token")) {
+                localStorage.setItem("token", t);
+                document.cookie = `token=${encodeURIComponent(t)}; path=/; domain=.qwen.ai; max-age=31536000`;
+              }
+              if (r && !localStorage.getItem("refresh_token")) {
+                localStorage.setItem("refresh_token", r);
+              }
+            } catch {}
+          }, pendingStorageSync).catch(() => {});
+          pendingStorageSync = null;
+        }
         const currentUrl = acctPage.url();
         const isAuthUrl = currentUrl.includes("/auth") || currentUrl.includes("/login");
-        if (isAuthUrl && !initialLoginAttempted && account.email && account.password) {
+        let pageLoggedIn = !isAuthUrl && (await isPageLoggedIn(acctPage, 10_000));
+        if (!pageLoggedIn) {
+          // Try fast silent token refresh first (supports OTP/passwordless and stale 15m tokens).
+          const refreshRes = await refreshAccountToken(account.id).catch(() => ({ success: false }));
+          if (refreshRes.success && !acctPage.isClosed()) {
+            await acctPage.goto(qwenUrl("/"), {
+              waitUntil: "domcontentloaded",
+              timeout: config.timeouts.navigation,
+            });
+            await sleep(1500);
+            const refreshedUrl = acctPage.url();
+            pageLoggedIn =
+              !refreshedUrl.includes("/auth") &&
+              !refreshedUrl.includes("/login") &&
+              (await isPageLoggedIn(acctPage, 10_000));
+          }
+        }
+        if (!pageLoggedIn && !initialLoginAttempted && account.email && account.password) {
           console.log(
             `[Playwright] Initial login needed for ${maskEmail(account.email)}, authenticating...`,
           );
@@ -2088,6 +2224,56 @@ export async function initPlaywrightForAccount(
               `Authentication failed for account ${maskEmail(account.email)}`,
             );
           }
+          if (!acctPage.isClosed()) {
+            await acctPage.goto(qwenUrl("/"), {
+              waitUntil: "domcontentloaded",
+              timeout: config.timeouts.navigation,
+            });
+            await sleep(1500);
+            pageLoggedIn =
+              !acctPage.url().includes("/auth") &&
+              !acctPage.url().includes("/login") &&
+              (await isPageLoggedIn(acctPage, 10_000));
+          }
+        }
+        if (!pageLoggedIn) {
+          let diagSummary = "";
+          try {
+            if (!acctPage.isClosed()) {
+              diagSummary = await acctPage.evaluate(async () => {
+                const btns: string[] = [];
+                for (const el of Array.from(document.querySelectorAll("button, a, [role='button']"))) {
+                  const t = String((el as any).innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+                  if (t && t.length <= 32) btns.push(t);
+                  if (btns.length >= 12) break;
+                }
+                const tok = (localStorage.getItem("token") || "").trim();
+                const hdrs: Record<string, string> = tok ? { Authorization: `Bearer ${tok}` } : {};
+                let v1 = "err";
+                try {
+                  const r1 = await fetch("/api/v1/auths/", { credentials: "include", headers: hdrs, signal: AbortSignal.timeout(2500) });
+                  v1 = `${r1.status}`;
+                } catch {}
+                let v2 = "err";
+                try {
+                  const r2 = await fetch("https://auth.qwen.ai/api/v2/auths/", { credentials: "include", headers: hdrs, signal: AbortSignal.timeout(2500) });
+                  const j2: any = await r2.json().catch(() => null);
+                  v2 = `${r2.status}:${j2?.success}:${JSON.stringify(j2?.data || j2).slice(0, 120)}`;
+                } catch {}
+                let setSt = "err";
+                try {
+                  const rs = await fetch("/api/v2/users/user/settings", { credentials: "include", headers: hdrs, signal: AbortSignal.timeout(2500) });
+                  const js: any = await rs.json().catch(() => null);
+                  setSt = `${rs.status}:${js?.success}:${js?.data?.code || ""}`;
+                } catch {}
+                const marker = Boolean(localStorage.getItem("qwen_token_logged_out_marker"));
+                return `url=${location.pathname} lsTokLen=${tok.length} marker=${marker} v1=${v1} v2=${v2} settings=${setSt} btns=${JSON.stringify(btns)}`;
+              });
+            }
+          } catch {}
+          throw new Error(
+            `Authentication failed for account ${maskEmail(account.email)}: page remained in guest/unauthenticated state${diagSummary ? ` (${diagSummary})` : ""}`,
+          );
         }
       } catch (err: any) {
         if (err?.message?.includes("Authentication failed for account")) {
@@ -2106,7 +2292,14 @@ export async function initPlaywrightForAccount(
           const liveCookies = await acctContext.cookies();
           const cookieStr = liveCookies.map((c) => `${c.name}=${c.value}`).join("; ");
           if (hasValidAuthToken(cookieStr) && isTokenExpiringSoon(cookieStr, 2)) {
-            await refreshAccountToken(account.id).catch(() => {});
+            const refreshRes = await refreshAccountToken(account.id).catch(() => ({ success: false }));
+            if (refreshRes?.success && !acctPage.isClosed()) {
+              await acctPage.goto(qwenUrl("/"), {
+                waitUntil: "domcontentloaded",
+                timeout: config.timeouts.navigation,
+              }).catch(() => {});
+              await sleep(1500);
+            }
           }
         } catch {}
         (acctPage as any).__qwenChatHomeLoaded = true;
@@ -2256,9 +2449,9 @@ export async function validateAccountLogin(
           c.name.toLowerCase().includes("session"),
       );
 
-      let loggedIn = hasAuthCookie;
+      let loggedIn = false;
 
-      if (!loggedIn && account.email && account.password) {
+      if (!hasAuthCookie && account.email && account.password) {
         // Need to register page temporarily for login functions
         accountPages.set(account.id, acctPage);
         try {
@@ -2267,7 +2460,7 @@ export async function validateAccountLogin(
           accountPages.delete(account.id);
         }
       } else {
-        // Validate session by navigating to chat page and checking login state
+        // Validate session by navigating to chat page and probing actual login/guest state
         try {
           await acctPage.goto(qwenUrl("/"), {
             waitUntil: "domcontentloaded",
@@ -2276,19 +2469,29 @@ export async function validateAccountLogin(
           await sleep(1500);
           const currentUrl = acctPage.url();
           const isAuthUrl = currentUrl.includes("/auth") || currentUrl.includes("/login");
-          if (isAuthUrl) {
-            if (account.email && account.password) {
-              accountPages.set(account.id, acctPage);
-              try {
-                loggedIn = await loginToQwen(account.id, account.email, account.password);
-              } finally {
-                accountPages.delete(account.id);
+          loggedIn = !isAuthUrl && (await isPageLoggedIn(acctPage, 6000));
+          if (!loggedIn) {
+            accountPages.set(account.id, acctPage);
+            try {
+              const refreshRes = await refreshAccountToken(account.id).catch(() => ({ success: false }));
+              if (refreshRes.success) {
+                await acctPage.goto(qwenUrl("/"), {
+                  waitUntil: "domcontentloaded",
+                  timeout: config.timeouts.navigation,
+                });
+                await sleep(1500);
+                const refreshedUrl = acctPage.url();
+                loggedIn =
+                  !refreshedUrl.includes("/auth") &&
+                  !refreshedUrl.includes("/login") &&
+                  (await isPageLoggedIn(acctPage, 6000));
               }
-            } else {
-              loggedIn = false;
+              if (!loggedIn && account.email && account.password) {
+                loggedIn = await loginToQwen(account.id, account.email, account.password);
+              }
+            } finally {
+              accountPages.delete(account.id);
             }
-          } else {
-            loggedIn = true;
           }
         } catch {
           loggedIn = false;
@@ -2624,13 +2827,28 @@ export async function verifyEmailOtpLogin(
     }).catch(() => {});
     await sleep(1000);
 
+    await session.page.evaluate(({ token, rTok }) => {
+      try {
+        localStorage.setItem("token", token);
+        localStorage.setItem("access_token", token);
+        if (rTok) localStorage.setItem("refresh_token", rTok);
+        document.cookie = `token=${encodeURIComponent(token)}; path=/; domain=.qwen.ai; max-age=31536000`;
+      } catch {}
+    }, { token: accessToken, rTok: refreshToken }).catch(() => {});
+
     await saveStorageState(session.context, session.accountId);
+
+    const liveCookies = await session.context.cookies().catch(() => []);
+    const serializedCookies =
+      liveCookies.length > 0
+        ? liveCookies.map((c) => `${c.name}=${c.value}`).join("; ")
+        : `token=${accessToken}`;
 
     const { saveAuthSession } = await import("../core/database.ts");
     const { parseJwtExpiry } = await import("../utils/jwt.ts");
     const exp = parseJwtExpiry(accessToken);
     saveAuthSession(session.accountId, {
-      cookie: `token=${accessToken}`,
+      cookie: serializedCookies,
       userAgent: session.fingerprint.userAgent,
       bxV: getQwenBxVersion(),
       version: getQwenWebVersion(),
@@ -3137,15 +3355,54 @@ async function loginViaApi(
     }
 
     if (signinSuccess) {
-      const token =
+      let token =
         data?.data?.access_token ||
         data?.data?.token ||
         data?.access_token ||
         data?.token;
-      const refreshToken =
+      let refreshToken =
         data?.data?.refresh_token || data?.refresh_token;
 
       if (token) {
+        // /api/v2/auths/signin returns a short-lived kid:"legacy" JWT that
+        // chat.qwen.ai/api/v2/* can reject until /api/v2/auths/refresh upgrades it.
+        // Upgrade once on /auth before navigating so / loads fully authenticated in 1 hop.
+        try {
+          const upgraded = await page
+            .evaluate(
+              async ({ tok, tz, version }) => {
+                try {
+                  const r = await fetch("https://auth.qwen.ai/api/v2/auths/refresh", {
+                    method: "POST",
+                    credentials: "include",
+                    signal: AbortSignal.timeout(6_000),
+                    headers: {
+                      accept: "application/json, text/plain, */*",
+                      "content-type": "application/json",
+                      source: "web",
+                      version,
+                      "x-request-origin": "https://chat.qwen.ai",
+                      timezone: tz,
+                      Authorization: `Bearer ${tok}`,
+                    },
+                  });
+                  const j: any = await r.json().catch(() => null);
+                  const nextTok = j?.data?.access_token || j?.data?.token || j?.access_token || j?.token;
+                  const nextRTok = j?.data?.refresh_token || j?.refresh_token;
+                  return nextTok ? { token: nextTok, refreshToken: nextRTok } : null;
+                } catch {
+                  return null;
+                }
+              },
+              { tok: token, tz: formatAsciiTimezone(), version: webVersion },
+            )
+            .catch(() => null);
+          if (upgraded?.token) {
+            token = upgraded.token;
+            if (upgraded.refreshToken) refreshToken = upgraded.refreshToken;
+          }
+        } catch {}
+
         try {
           await page.context().addCookies([
             {
@@ -3184,7 +3441,11 @@ async function loginViaApi(
             { tok: token, rTok: refreshToken },
           )
           .catch(() => {});
-        await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+        await sleep(1500);
+        if (!(await isPageLoggedIn(page, 6000).catch(() => false))) {
+          await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+          await sleep(1500);
+        }
         return { success: true, token, refreshToken };
       }
     }
@@ -4248,7 +4509,16 @@ export async function captureQwenHeaders(
           const liveCookies = await page.context().cookies();
           const cookieStr = liveCookies.map((c) => `${c.name}=${c.value}`).join("; ");
           if (hasValidAuthToken(cookieStr) && isTokenExpiringSoon(cookieStr, 2)) {
-            await refreshAccountToken(accountId, { bypassBackoff: true }).catch(() => {});
+            const preRefresh = await refreshAccountToken(accountId, { bypassBackoff: true }).catch(
+              () => ({ success: false }),
+            );
+            if (preRefresh?.success && !page.isClosed()) {
+              await page.goto(qwenUrl("/"), {
+                waitUntil: "domcontentloaded",
+                timeout: Math.min(config.timeouts.navigation, timeoutMs),
+              }).catch(() => {});
+              await sleep(Math.min(1500, Math.max(50, Math.floor(timeoutMs / 6))));
+            }
           }
         } catch {}
       }
@@ -4269,25 +4539,25 @@ export async function captureQwenHeaders(
           console.log(
             `⚡ [Playwright] Token refreshed silently during header capture for ${accountId}`,
           );
-          if (isAuthUrl) {
-            await page.goto(qwenUrl("/"), {
-              waitUntil: "domcontentloaded",
-              timeout: Math.min(config.timeouts.navigation, timeoutMs),
-            });
-            await sleep(1500);
-          }
+          await page.goto(qwenUrl("/"), {
+            waitUntil: "domcontentloaded",
+            timeout: Math.min(config.timeouts.navigation, timeoutMs),
+          }).catch(() => {});
+          await sleep(Math.min(1500, Math.max(50, Math.floor(timeoutMs / 6))));
           refreshedLoggedIn = await isPageLoggedIn(page, 6000);
           if (refreshedLoggedIn) {
             armOverallDeadline();
           }
         }
 
+        const { getAccountCredentials } = await import("../core/accounts.ts");
+        const creds = getAccountCredentials(accountId);
+        const hasCreds = Boolean(creds && creds.email && creds.password);
         const stillSuspected =
-          !silentRefresh.success || (!refreshedLoggedIn && isAuthUrl);
+          !silentRefresh.success ||
+          (!refreshedLoggedIn && (isAuthUrl || hasCreds));
         if (stillSuspected) {
-          const { getAccountCredentials } = await import("../core/accounts.ts");
-          const creds = getAccountCredentials(accountId);
-          if (creds && creds.email && creds.password) {
+          if (hasCreds && creds) {
             console.warn(
               `⚠️  [Playwright] Session expired or guest state detected during header capture for ${accountId}; re-authenticating...`,
             );

@@ -522,7 +522,13 @@ async function resolveEmbeddedDns(): Promise<ResolvedEmbeddedDns> {
     }
   }
   if (winners.length > 0) {
-    console.log(`🌐 [Playwright] Embedded DNS winners: ${winners.join(", ")}`);
+    if (process.env.QWEN_DNS_DEBUG === "true") {
+      console.log(`🌐 [Playwright] Embedded DNS winners: ${winners.join(", ")}`);
+    } else {
+      console.log(
+        `🌐 [Playwright] Embedded DNS ready (${winners.length}/${EMBEDDED_DNS_HOSTS.length} hosts)`,
+      );
+    }
   }
   let rules = buildHostResolverRules(answersByHost);
   const anchorIps = ipsByHost.get(CAPTCHA_OPEN_ANCHOR_HOST);
@@ -667,7 +673,9 @@ async function ensureResolved(): Promise<ResolvedEmbeddedDns> {
           resolvedAt: Date.now(),
           inFlight: null,
         };
-        console.log(`🌐 [Playwright] Embedded DNS rules resolved: ${resolved.rules}`);
+        if (process.env.QWEN_DNS_DEBUG === "true") {
+          console.log(`🌐 [Playwright] Embedded DNS rules resolved: ${resolved.rules}`);
+        }
         installNodePinnedLookup(resolved.ipsByHost);
         return resolved;
       }
