@@ -104,7 +104,9 @@ export const DEFAULT_DNS_CANDIDATES: readonly DnsCandidate[] = [
   { kind: "doh-wire", name: "quad9", endpoint: "https://dns.quad9.net/dns-query" },
   { kind: "doh-wire", name: "adguard-unfiltered", endpoint: "https://unfiltered.adguard-dns.com/dns-query" },
   { kind: "doh-wire", name: "mullvad", endpoint: "https://dns.mullvad.net/dns-query" },
-  { kind: "udp", name: "controld-udp", server: "76.76.2.2" },
+  // 76.76.2.0 is Control D's unfiltered (P0) profile; 76.76.2.2 is their
+  // Ads & Tracking (P2) filtering profile and must not be a candidate here.
+  { kind: "udp", name: "controld-udp", server: "76.76.2.0" },
   { kind: "udp", name: "quad9-udp", server: "9.9.9.9" },
   { kind: "udp", name: "adguard-unfiltered-udp", server: "94.140.15.15" },
   { kind: "udp", name: "cloudflare-udp", server: "1.1.1.1" },

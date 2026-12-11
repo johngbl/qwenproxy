@@ -14,6 +14,7 @@ import {
   selectConsensusAnswer,
   resolveHostEarlyExit,
   isRoutablePublicIpv4,
+  DEFAULT_DNS_CANDIDATES,
   installNodePinnedLookup,
   EMBEDDED_DNS_HOSTS,
   CAPTCHA_OPEN_WILDCARD_HOST,
@@ -262,6 +263,13 @@ test("pinned host list covers the browser critical path plus the captcha wildcar
     );
   }
   assert.equal(CAPTCHA_OPEN_WILDCARD_HOST, "*.captcha-open-southeast.aliyuncs.com");
+  // Control D UDP must be the unfiltered P0 profile (76.76.2.0), never the
+  // Ads & Tracking (P2, 76.76.2.2) filtering profile.
+  const controldUdp = DEFAULT_DNS_CANDIDATES.find((c) => c.name === "controld-udp");
+  assert.equal(
+    controldUdp?.kind === "udp" ? controldUdp.server : undefined,
+    "76.76.2.0",
+  );
 });
 
 test("installNodePinnedLookup pins exact and wildcard hosts and delegates the rest", async () => {
