@@ -13,6 +13,7 @@ import {
   parseDnsWireAnswers,
   selectConsensusAnswer,
   resolveHostEarlyExit,
+  isRoutablePublicIpv4,
   installNodePinnedLookup,
   EMBEDDED_DNS_HOSTS,
   CAPTCHA_OPEN_WILDCARD_HOST,
@@ -217,7 +218,7 @@ test("resolveHostEarlyExit finishes once enough usable answers are in", async ()
   const queryFn = async (candidate: DnsCandidate) => {
     if (candidate.name === "c5") await sleepMs(400);
     const idx = Number(candidate.name.slice(1));
-    return [{ name: host, type: 1, data: `10.0.0.${idx + 1}` }];
+    return [{ name: host, type: 1, data: `203.0.113.${idx + 1}` }];
   };
   const started = Date.now();
   const resolved = await resolveHostEarlyExit(host, fakeCandidates(6), queryFn, {
@@ -300,4 +301,46 @@ test("installNodePinnedLookup pins exact and wildcard hosts and delegates the re
   } finally {
     resetEmbeddedDnsCacheForTests();
   }
+});
+
+test("isRoutablePublicIpv4 rejects sinkholes and accepts public CDN answers", () => {
+  for (const bad of ["0.0.0.0", "127.0.0.1", "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.0.1", "224.0.0.1", "255.255.255.255", "not-an-ip", "1.2.3.999"]) {
+    assert.equal(isRoutablePublicIpv4(bad), false, `${bad} must be rejected`);
+  }
+  for (const good of ["47.87.58.170", "128.14.116.194", "2.18.20.54", "59.82.132.149", "172.32.0.1"]) {
+    assert.equal(isRoutablePublicIpv4(good), true, `${good} must be accepted`);
+  }
+});
+
+test("sinkhole answers never enter resolver rules or win consensus", async () => {
+  const rules = buildHostResolverRules(
+    new Map([
+      [
+        "ynuf.alipay.com",
+        [
+          { name: "ynuf.alipay.com", type: 1, data: "0.0.0.0" },
+          { name: "ynuf.alipay.com", type: 1, data: "47.246.182.25" },
+        ],
+      ],
+    ]),
+  );
+  assert.equal(rules, "MAP ynuf.alipay.com 47.246.182.25");
+
+  // Fast sinkhole answer loses to slower unanimous real answers.
+  const host = "ynuf.alipay.com";
+  const candidates = fakeCandidates(4);
+  const queryFn = async (candidate: DnsCandidate) => {
+    if (candidate.name === "c0") {
+      await sleepMs(10);
+      return [{ name: host, type: 1, data: "0.0.0.0" }];
+    }
+    await sleepMs(40);
+    return [{ name: host, type: 1, data: "47.246.182.25" }];
+  };
+  const resolved = await resolveHostEarlyExit(host, candidates, queryFn, {
+    deadlineMs: 2_000,
+    consensusVotes: 3,
+    usableTarget: 99,
+  });
+  assert.deepEqual(resolved?.ips, ["47.246.182.25"]);
 });

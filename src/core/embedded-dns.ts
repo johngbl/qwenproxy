@@ -295,6 +295,28 @@ export interface CandidateAnswer {
   records: DohAnswerRecord[];
 }
 
+/**
+ * Reject sinkhole/non-routable IPv4 answers (0.0.0.0, loopback, private,
+ * link-local, CGNAT, multicast/reserved). Observed live: a provider answered
+ * `ynuf.alipay.com -> 0.0.0.0` fast enough to win consensus, which then
+ * pinned the AWSC umid beacon host to nowhere in Chromium. Public Qwen /
+ * Aliyun / Akamai answers are never in these ranges.
+ */
+export function isRoutablePublicIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
 function answerIps(records: DohAnswerRecord[], host: string): string[] {
   const ips = new Set<string>();
   const chain = new Set([normalizeName(host)]);
@@ -306,7 +328,11 @@ function answerIps(records: DohAnswerRecord[], host: string): string[] {
       if (record.type === DNS_CNAME && !chain.has(record.data)) {
         chain.add(record.data);
         grew = true;
-      } else if (record.type === DNS_A && /^\d{1,3}(\.\d{1,3}){3}$/.test(record.data)) {
+      } else if (
+        record.type === DNS_A &&
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(record.data) &&
+        isRoutablePublicIpv4(record.data)
+      ) {
         ips.add(record.data);
       }
     }
