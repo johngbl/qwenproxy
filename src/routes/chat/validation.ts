@@ -5,6 +5,7 @@ import { processImagesForQwen } from "../upload.ts";
 import { logger, isToolcallDebugEnabled } from "../../core/logger.js";
 import { config } from "../../core/config.ts";
 import { getBasicHeaders } from "../../services/auth-playwright.ts";
+import { loadAccounts } from "../../core/accounts.ts";
 import { buildToolInstructions } from "../../tools/instructions.ts";
 import {
   mapClientModelToQwen,
@@ -118,6 +119,7 @@ async function buildPromptFromMessages(
   const toolCallNamesById = new Map<string, string>();
   const allFiles: QwenFileEntry[] = [];
   const currentFiles: QwenFileEntry[] = [];
+  let uploadAccountId: string | undefined;
   const currentStartIndex = getCurrentPromptStartIndex(messages);
 
   // Pre-build tool_call_id -> name mapping in O(n)
@@ -150,14 +152,19 @@ async function buildPromptFromMessages(
           // OpenAI/AI-SDK file attachments (pasted text, local files):
           // {type:"file", file:{file_data,filename}} or {type:"file", mime, url}.
           (p.type === "file" &&
-            (p.file?.file_data || p.url || p.file_url?.url || p.data)),
+            (p.file?.file_data || p.url || p.file_url?.url || p.data)) ||
+          (p.type === "input_audio" && p.input_audio?.data),
       );
 
       if (imageParts.length > 0 && isCurrentMessage) {
         try {
           if (!uploadHeaders) {
+            // Resolve the uploader account once and pass it to both the
+            // headers and the processor, so retained-payload ownership
+            // always matches the account that actually uploaded.
+            const uploaderAccountId = loadAccounts()[0]?.id;
             const { cookie, userAgent, bxV, bxUa, bxUmidtoken } =
-              await getBasicHeaders();
+              await getBasicHeaders(uploaderAccountId);
             uploadHeaders = {
               cookie,
               "user-agent": userAgent,
@@ -165,10 +172,12 @@ async function buildPromptFromMessages(
               "bx-umidtoken": bxUmidtoken,
               "bx-v": bxV,
             };
+            uploadAccountId = uploaderAccountId;
           }
           const { text, files } = await processImagesForQwen(
             msg.content as any[],
             uploadHeaders,
+            uploadAccountId,
           );
           contentStr = text;
           allFiles.push(...files);

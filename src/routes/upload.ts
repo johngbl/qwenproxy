@@ -310,10 +310,20 @@ async function downloadRemoteMedia(url: string): Promise<{
   const headerMime =
     response.headers.get("content-type")?.split(";")[0].trim() || "";
   const filename = getFilenameFromUrl(url, headerMime || undefined);
-  const detectedMime =
+  let detectedMime =
     headerMime && SUPPORTED_MIME_TYPES.has(headerMime)
       ? headerMime
       : detectFileType(filename).mime;
+
+  // Text/code payloads (.py/.log/.ts...) serve text/* or octet-stream
+  // mimes outside FILE_TYPE_MAP; Qwen reads them as documents by filename,
+  // so accept any text-ish payload as text/plain instead of dropping it.
+  if (
+    !SUPPORTED_MIME_TYPES.has(detectedMime) &&
+    (detectedMime.startsWith("text/") || headerMime.startsWith("text/"))
+  ) {
+    detectedMime = "text/plain";
+  }
 
   if (!SUPPORTED_MIME_TYPES.has(detectedMime)) {
     throw new Error(
@@ -672,8 +682,9 @@ type ProcessableContentPart = {
   image_url?: { url: string };
   video_url?: { url: string };
   audio_url?: { url: string };
-  file_url?: { url: string };
+  file_url?: { url: string; filename?: string };
   file?: { file_data?: string; filename?: string };
+  input_audio?: { data?: string; format?: string };
   mime?: string;
   url?: string;
   filename?: string;
@@ -691,16 +702,27 @@ type ProcessableContentPart = {
  */
 function resolveFilePart(
   part: ProcessableContentPart,
-): { url: string; filename?: string } | null {
+): { url: string; filename?: string; mime?: string } | null {
+  if (part.type === "input_audio" && part.input_audio?.data) {
+    return {
+      url: part.input_audio.data,
+      mime: `audio/${part.input_audio.format || "mpeg"}`,
+    };
+  }
   if (part.type !== "file") return null;
   const url =
     part.file?.file_data || part.url || part.file_url?.url || part.data || "";
   if (!url) return null;
-  return { url, filename: part.file?.filename || part.filename };
+  return { url, filename: part.file?.filename || part.filename, mime: part.mime };
 }
 
 function isRawBase64(value: string): boolean {
-  return /^[A-Za-z0-9+/=\s]+$/.test(value) && value.length % 4 === 0;
+  const compact = value.replace(/\s+/g, "");
+  return (
+    compact.length > 0 &&
+    compact.length % 4 === 0 &&
+    /^[A-Za-z0-9+/=]+$/.test(compact)
+  );
 }
 
 interface RetainedFilePayload {
@@ -747,6 +769,8 @@ export async function reuploadQwenFilesForAccount(
   if (!targetAccountId || files.length === 0) return files;
   let targetHeaders: Record<string, string> | null = null;
   for (const entry of files) {
+    // Only document-class files are account-bound; media resolves by URL.
+    if (entry.file_class !== "file") continue;
     const retained = retainedFilePayloads.get(entry);
     if (!retained || retained.accountId === targetAccountId) continue;
     try {
@@ -804,8 +828,11 @@ export async function processImagesForQwen(
       resolveFilePart(part) !== null
     ) {
       const filePart = resolveFilePart(part);
+      const providedFilename =
+        filePart?.filename ||
+        (part.type === "file_url" ? part.file_url?.filename : undefined);
       const mediaUrl =
-        part.type === "file" && filePart
+        filePart
           ? filePart.url
           : part.type === "video_url"
             ? part.video_url!.url
@@ -823,7 +850,7 @@ export async function processImagesForQwen(
       if (mediaUrl.startsWith("http://") || mediaUrl.startsWith("https://")) {
         try {
           const remoteMedia = await downloadRemoteMedia(mediaUrl);
-          filename = remoteMedia.filename;
+          filename = providedFilename || remoteMedia.filename;
           fileSize = remoteMedia.buffer.length;
           retainedBuffer = remoteMedia.buffer;
           const typeInfo = detectFileType(filename);
@@ -853,17 +880,29 @@ export async function processImagesForQwen(
           const isDataUrl = mediaUrl.startsWith("data:");
           const dataMime = isDataUrl
             ? mediaUrl.match(/^data:([^;]+)/)?.[1] || ""
-            : part.mime || "";
+            : filePart?.mime || part.mime || "";
           const isVideoData = dataMime.startsWith("video/");
           const isAudioData = dataMime.startsWith("audio/");
+          const isFileLikePart =
+            part.type === "file" ||
+            part.type === "file_url" ||
+            part.type === "input_audio";
           const detectedExt =
             getExtensionFromMime(dataMime) ||
-            (isVideoData ? "mp4" : isAudioData ? "mp3" : "png");
+            (isVideoData
+              ? "mp4"
+              : isAudioData
+                ? "mp3"
+                : isFileLikePart
+                  ? dataMime.startsWith("text/")
+                    ? "txt"
+                    : "bin"
+                  : "png");
           const base64Data = isDataUrl ? mediaUrl.split(",")[1] : mediaUrl;
           const buffer = Buffer.from(base64Data, "base64");
           retainedBuffer = buffer;
           filename =
-            filePart?.filename ||
+            providedFilename ||
             `${isVideoData ? "video" : isAudioData ? "audio" : "file"}_${Date.now()}.${detectedExt}`;
           fileSize = buffer.length;
           const typeInfo = detectFileType(filename);
@@ -921,7 +960,10 @@ export async function processImagesForQwen(
           uploadTaskId: uuidv4(),
         };
         files.push(entry);
-        if (retainedBuffer) {
+        // Only documents are account-bound (see reuploadQwenFilesForAccount);
+        // retaining media buffers would pin up to 100MB per upload in RAM
+        // and cause a redundant second upload on every rotation.
+        if (retainedBuffer && typeInfo.fileClass === "file") {
           retainedFilePayloads.set(entry, {
             buffer: retainedBuffer,
             filename,

@@ -93,6 +93,9 @@ export function translateAnthropicToOpenAI(
         const imageBlocks = msg.content.filter(
           (b) => b && typeof b === "object" && b.type === "image",
         );
+        const documentBlocks = msg.content.filter(
+          (b) => b && typeof b === "object" && b.type === "document",
+        );
 
         // Tool results become individual role="tool" messages
         for (const tr of toolResults) {
@@ -119,9 +122,16 @@ export function translateAnthropicToOpenAI(
           });
         }
 
-        // Remaining user content (text and images)
-        if (imageBlocks.length > 0) {
-          const parts: Array<{ type: string; text?: string; image_url?: { url: string } }> = [];
+        // Remaining user content (text, images, documents)
+        if (imageBlocks.length > 0 || documentBlocks.length > 0) {
+          const parts: Array<{
+            type: string;
+            text?: string;
+            image_url?: { url: string };
+            mime?: string;
+            url?: string;
+            filename?: string;
+          }> = [];
           for (const tb of textBlocks) {
             if (tb.text) parts.push({ type: "text", text: tb.text });
           }
@@ -140,6 +150,33 @@ export function translateAnthropicToOpenAI(
                   image_url: { url: ib.source.url },
                 });
               }
+            }
+          }
+          for (const db of documentBlocks) {
+            const source = (db as any).source;
+            if (!source) continue;
+            const title = typeof (db as any).title === "string" ? (db as any).title : undefined;
+            if (source.type === "base64" && source.data) {
+              parts.push({
+                type: "file",
+                mime: source.media_type || "application/octet-stream",
+                url: `data:${source.media_type || "application/octet-stream"};base64,${source.data}`,
+                filename: title,
+              });
+            } else if (source.type === "url" && source.url) {
+              parts.push({
+                type: "file",
+                mime: source.media_type || "application/octet-stream",
+                url: source.url,
+                filename: title,
+              });
+            } else if (source.type === "text" && typeof source.data === "string") {
+              parts.push({
+                type: "file",
+                mime: source.media_type || "text/plain",
+                url: `data:${source.media_type || "text/plain"};base64,${Buffer.from(source.data, "utf8").toString("base64")}`,
+                filename: title,
+              });
             }
           }
           if (parts.length > 0) {

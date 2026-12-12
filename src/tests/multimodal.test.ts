@@ -314,3 +314,170 @@ test("reuploadQwenFilesForAccount re-binds document files to the completion acco
     globalThis.fetch = originalFetch;
   }
 });
+
+test("media entries are not retained or re-uploaded on account rotation", async () => {
+  const originalFetch = globalThis.fetch;
+  let stsRequests = 0;
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      stsRequests++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: `req-${stsRequests}`,
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: `https://oss.example/img-${stsRequests}.png?signature=123`,
+            file_path: `uploads/img-${stsRequests}.png`,
+            file_id: `img-${stsRequests}`,
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input);
+  };
+
+  try {
+    const png =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const result = await processImagesForQwen(
+      [{ type: "image_url", image_url: { url: png } }],
+      { cookie: "token=mock", "user-agent": "mock", "bx-v": "2.5.36" },
+      "account-a",
+    );
+    assert.strictEqual(result.files.length, 1);
+    assert.strictEqual(result.files[0].file_class, "vision");
+    assert.strictEqual(stsRequests, 1);
+
+    const rotated = await reuploadQwenFilesForAccount(result.files, "account-b");
+    assert.strictEqual(rotated[0].id, "img-1", "images resolve by URL; no re-upload");
+    assert.strictEqual(stsRequests, 1, "no redundant STS/upload for media");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("file_url filename is preserved and unknown payloads fall back to .bin (not .png)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "req-1",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/x?signature=123",
+            file_path: "uploads/x",
+            file_id: "file-x",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input);
+  };
+
+  const headers = {
+    cookie: "token=mock",
+    "user-agent": "mock",
+    "bx-v": "2.5.36",
+  };
+  try {
+    const named = await processImagesForQwen(
+      [
+        {
+          type: "file_url",
+          file_url: {
+            url: `data:text/plain;base64,${Buffer.from("named").toString("base64")}`,
+            filename: "relatorio.txt",
+          },
+        },
+      ],
+      headers,
+      "account-a",
+    );
+    assert.strictEqual(named.files[0].name, "relatorio.txt");
+
+    const anonymous = await processImagesForQwen(
+      [
+        {
+          type: "file",
+          file: { file_data: Buffer.from("raw-bytes").toString("base64") },
+        },
+      ],
+      headers,
+      "account-a",
+    );
+    assert.strictEqual(anonymous.files.length, 1);
+    assert.ok(
+      anonymous.files[0].name.endsWith(".bin"),
+      `expected .bin fallback, got ${anonymous.files[0].name}`,
+    );
+    assert.strictEqual(anonymous.files[0].file_class, "file");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("processImagesForQwen uploads OpenAI input_audio parts", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: any) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "req-1",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/audio.wav?signature=123",
+            file_path: "uploads/audio.wav",
+            file_id: "audio-1",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input);
+  };
+
+  try {
+    const result = await processImagesForQwen(
+      [
+        {
+          type: "input_audio",
+          input_audio: {
+            data: Buffer.from("fake-wav-bytes").toString("base64"),
+            format: "wav",
+          },
+        },
+      ],
+      { cookie: "token=mock", "user-agent": "mock", "bx-v": "2.5.36" },
+      "account-a",
+    );
+    assert.strictEqual(result.files.length, 1);
+    assert.ok(result.files[0].name.endsWith(".wav"));
+    assert.strictEqual(result.files[0].file_type, "audio/wav");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -559,3 +559,40 @@ test("Anthropic: translateStreamChunk handles thinking, text, and tool calls in 
   assert.equal(events4[1].delta.stop_reason, "tool_use");
   assert.equal(events4[1].usage.output_tokens, 30);
 });
+
+test("Anthropic: document blocks become file parts instead of being dropped", () => {
+  const translated = translateAnthropicToOpenAI({
+    model: "claude-3-7-sonnet-20250219",
+    max_tokens: 1024,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "summarize the attached notes" },
+          {
+            type: "document",
+            title: "notas.txt",
+            source: {
+              type: "base64",
+              media_type: "text/plain",
+              data: Buffer.from("document body").toString("base64"),
+            },
+          },
+          {
+            type: "document",
+            source: { type: "url", url: "https://example.com/spec.pdf" },
+          },
+        ],
+      },
+    ],
+  } as any);
+
+  const userMsg = translated.messages.find((m: any) => m.role === "user");
+  assert.ok(Array.isArray(userMsg?.content), "user content should be parts");
+  const parts = userMsg!.content as any[];
+  const files = parts.filter((p) => p.type === "file");
+  assert.equal(files.length, 2);
+  assert.equal(files[0].filename, "notas.txt");
+  assert.ok(String(files[0].url).startsWith("data:text/plain;base64,"));
+  assert.equal(files[1].url, "https://example.com/spec.pdf");
+});
