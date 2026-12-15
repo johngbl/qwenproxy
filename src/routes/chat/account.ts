@@ -420,6 +420,36 @@ async function attemptRelogin(
 	return false;
 }
 
+export interface AccountCooldownSnapshot {
+	reason: string;
+	remainingMs: number;
+}
+
+/**
+ * Terminal-error polish: when every configured account ended the acquire
+ * loop on some cooldown and at least one is membership-quota-bound until
+ * the daily reset, surface that quota fact instead of the last attempt's
+ * error (typically a WAF challenge from a short-quarantined account).
+ * Returns null unless ALL accounts are on cooldown and >=1 is membership.
+ */
+export function buildMembershipExhaustedError(
+	snapshots: AccountCooldownSnapshot[],
+	totalAccounts: number,
+	modelLabel: string,
+): (Error & { upstreamStatus: number; upstreamCode: string; retryAfterMs: number }) | null {
+	if (totalAccounts <= 0 || snapshots.length !== totalAccounts) return null;
+	const membership = snapshots.filter((s) => s.reason.includes("MembershipLimit"));
+	if (membership.length === 0) return null;
+	const retryAfterMs = Math.min(...membership.map((s) => s.remainingMs));
+	const err = new Error(
+		`All accounts are unavailable for ${modelLabel}: membership limit (quota) reached on ${membership.length}/${totalAccounts} account(s) and the rest are on cooldown. Retry in about ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`,
+	) as Error & { upstreamStatus: number; upstreamCode: string; retryAfterMs: number };
+	err.upstreamStatus = 429;
+	err.upstreamCode = "membership_limit";
+	err.retryAfterMs = retryAfterMs;
+	return err;
+}
+
 export async function acquireUpstreamStream(
 	params: AcquireParams,
 ): Promise<StreamCreationResult | StreamCreationFailure> {
@@ -849,6 +879,34 @@ export async function acquireUpstreamStream(
 				completionId,
 				allOnCooldown: true,
 				retryAfterMs,
+			};
+		}
+	}
+
+	// Every account ended on cooldown and the binding constraint is the
+	// daily membership quota: say so instead of surfacing the last
+	// attempt's WAF/network error, which misdiagnoses a quota-dead pool.
+	if (lastError && configuredAccounts.length > 0) {
+		const snapshots = configuredAccounts
+			.map((acc) => getEffectiveAccountLimitInfo(acc.id, quotaModel))
+			.filter(
+				(
+					info,
+				): info is NonNullable<ReturnType<typeof getAccountCooldownInfo>> =>
+					info !== null,
+			)
+			.map((info) => ({ reason: info.reason, remainingMs: info.remainingMs }));
+		const quotaError = buildMembershipExhaustedError(
+			snapshots,
+			configuredAccounts.length,
+			quotaModel ?? params.model,
+		);
+		if (quotaError) {
+			return {
+				error: quotaError,
+				completionId,
+				allOnCooldown: true,
+				retryAfterMs: quotaError.retryAfterMs,
 			};
 		}
 	}

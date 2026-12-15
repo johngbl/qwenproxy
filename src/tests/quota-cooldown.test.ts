@@ -6,6 +6,7 @@ import {
 } from "../routes/chat/retry-policy.ts";
 import { computeQuotaCooldownMs } from "../routes/chat/retry-policy.ts";
 import { markAccountRateLimited, getAccountCooldownInfo } from "../core/account-manager.ts";
+import { buildMembershipExhaustedError } from "../routes/chat/account.ts";
 
 /**
  * Quota-cooldown correctness (from the 2026-08-21 production log, timestamps UTC):
@@ -102,4 +103,50 @@ test("quota: update_member and membership limit error rotates account and sets m
   assert.equal(action.reason, "quota_or_rate_limit");
   assert.ok(action.accountCooldownMs! > 0);
   assert.ok(action.accountCooldownMs! <= 24 * 60 * 60 * 1000);
+});
+
+test("quota: membership-exhausted terminal error only when every account is on cooldown", () => {
+  const allMembership = buildMembershipExhaustedError(
+    [
+      { reason: "MembershipLimit(qwen4-max)", remainingMs: 27_006_000 },
+      { reason: "MembershipLimit(qwen4-max)", remainingMs: 20_000_000 },
+    ],
+    2,
+    "qwen4-max",
+  );
+  assert.ok(allMembership);
+  assert.equal(allMembership!.upstreamCode, "membership_limit");
+  assert.equal(allMembership!.upstreamStatus, 429);
+  assert.equal(allMembership!.retryAfterMs, 20_000_000, "earliest quota reset wins");
+  assert.match(allMembership!.message, /membership limit \(quota\) reached on 2\/2/);
+
+  const mixed = buildMembershipExhaustedError(
+    [
+      { reason: "WafChallenge", remainingMs: 120_000 },
+      { reason: "MembershipLimit(qwen4-max)", remainingMs: 27_006_000 },
+    ],
+    2,
+    "qwen4-max",
+  );
+  assert.ok(mixed, "one membership-bound account makes quota the binding constraint");
+  assert.equal(mixed!.retryAfterMs, 27_006_000);
+
+  assert.equal(
+    buildMembershipExhaustedError([{ reason: "MembershipLimit(qwen4-max)", remainingMs: 1000 }], 2, "qwen4-max"),
+    null,
+    "not every account on cooldown -> keep lastError",
+  );
+  assert.equal(
+    buildMembershipExhaustedError(
+      [
+        { reason: "WafChallenge", remainingMs: 120_000 },
+        { reason: "WafChallenge", remainingMs: 60_000 },
+      ],
+      2,
+      "qwen4-max",
+    ),
+    null,
+    "no membership cooldown -> keep lastError",
+  );
+  assert.equal(buildMembershipExhaustedError([], 0, "qwen4-max"), null);
 });
