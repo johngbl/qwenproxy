@@ -71,7 +71,7 @@ const envSchema = z
     PLAYWRIGHT_INIT_BATCH_SIZE: z.string().default("1"),
     PLAYWRIGHT_CONTEXT_CLOSE_TIMEOUT_MS: z.string().default("10000"),
     PLAYWRIGHT_IDLE_CONTEXT_TTL_MS: z.string().default("60000"),
-    PLAYWRIGHT_JS_HEAP_MB: z.string().default("256"),
+    PLAYWRIGHT_JS_HEAP_MB: z.string().default("192"),
     PLAYWRIGHT_LOW_MEMORY_FLAGS: z.string().default("true"),
     // Keep 2 warm contexts by default ({main + reserve} covers the common
     // failover hop without opening one browser per account): after warmup two
@@ -81,7 +81,7 @@ const envSchema = z
     // own context while serving. Accounts in cooldown (rate-limited) sit idle,
     // drop out of the warm set and get evicted.
     PLAYWRIGHT_MAX_ACTIVE_CONTEXTS: z.string().default("2"),
-    PLAYWRIGHT_STARTUP_WARM_ACCOUNTS: z.string().default("4"),
+    PLAYWRIGHT_STARTUP_WARM_ACCOUNTS: z.string().default("2"),
     PLAYWRIGHT_PREPARE_ALL_ON_STARTUP: z.string().default("false"),
     CAPTCHA_SOLVER_ENABLED: z.string().default("true"),
     CAPTCHA_SOLVER_MAX_ATTEMPTS: z.string().default("3"),

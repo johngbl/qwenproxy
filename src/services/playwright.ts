@@ -4064,6 +4064,62 @@ export async function refreshAccountToken(
  * The optional page and timeout make the capture path independently testable
  * without starting a real browser.
  */
+/**
+ * One-shot guest recovery for header capture: silent token refresh first,
+ * then a real re-login when credentials exist. Returns a named reason on
+ * failure so the settle error tells the operator exactly which step died
+ * (externally-added accounts often have no stored credentials — the remedy
+ * is `qpx login`, not more reloads).
+ */
+export async function recoverGuestSessionForCapture(
+  page: Page,
+  accountId: string,
+): Promise<{ ok: boolean; reason: string }> {
+  const silent = await refreshAccountToken(accountId).catch(() => ({ success: false }));
+  if (silent.success) {
+    await page
+      .goto(qwenUrl("/"), {
+        waitUntil: "domcontentloaded",
+        timeout: Math.min(config.timeouts.navigation, 60_000),
+      })
+      .catch(() => {});
+    await sleep(1500);
+    if (await isPageLoggedIn(page, 6000).catch(() => false)) {
+      console.log(
+        `⚡ [Playwright] Guest session recovered via silent refresh for ${accountId}`,
+      );
+      return { ok: true, reason: "silent-refresh" };
+    }
+  }
+
+  const { getAccountCredentials } = await import("../core/accounts.ts");
+  const creds = getAccountCredentials(accountId);
+  if (!creds?.email || !creds?.password) {
+    return {
+      ok: false,
+      reason: "no stored credentials for re-login (run 'qpx login' for this account)",
+    };
+  }
+  const okLogin = await loginToQwen(accountId, creds.email, creds.password).catch(
+    () => false,
+  );
+  if (!okLogin) return { ok: false, reason: "re-login failed" };
+  await page
+    .goto(qwenUrl("/"), {
+      waitUntil: "domcontentloaded",
+      timeout: Math.min(config.timeouts.navigation, 60_000),
+    })
+    .catch(() => {});
+  await sleep(2000);
+  if (await isPageLoggedIn(page, 6000).catch(() => false)) {
+    console.log(
+      `⚡ [Playwright] Guest session recovered via re-login for ${accountId}`,
+    );
+    return { ok: true, reason: "re-login" };
+  }
+  return { ok: false, reason: "still not logged in after re-login" };
+}
+
 export async function captureQwenHeaders(
   accountId: string,
   pageOverride?: Page,
@@ -4107,6 +4163,7 @@ export async function captureQwenHeaders(
       let lastAttemptInputMissing = false;
       let graceTimeoutCount = 0;
       let wakeTriggerLoop: (() => void) | undefined;
+      let guestRecoveryAttempted = false;
       let deadline = Date.now() + timeoutMs;
       const remainingBudgetMs = () => deadline - Date.now();
       // Grace-window challenge watcher + /api/v2/chats/new diagnosis (see the
@@ -4616,6 +4673,47 @@ export async function captureQwenHeaders(
         });
       } catch {
         if (settled || page.isClosed()) return;
+        // A missing chat input on a fresh (virgin-profile) sign-in is the
+        // guest/onboarding signature: the SPA rendered the landing page
+        // without an authenticated composer. Reloading re-renders the same
+        // guest page forever (observed loop through 3 attempts + outer
+        // retries: "Aquecendo..." with an authenticated device that never
+        // gets a session). Probe login state once per capture here: guest
+        // -> one silent-refresh/re-login recovery mid-capture; still no
+        // input after recovery -> settle with the named hint so the caller
+        // backs off instead of looping.
+        const loggedIn = await isPageLoggedIn(page, 5000).catch(() => false);
+        if (!loggedIn) {
+          if (guestRecoveryAttempted) {
+            settle(
+              captureFailure(
+                new Error(
+                  `Header capture failed for ${accountId}: chat input never appeared and page is not logged in (guest session)`,
+                ),
+              ),
+            );
+            return;
+          }
+          guestRecoveryAttempted = true;
+          console.warn(
+            `⚠️  [Playwright] Chat input missing and page not logged in for ${accountId} (attempt ${attempt}); attempting one silent-refresh/re-login recovery instead of reloading blindly`,
+          );
+          const recovered = await recoverGuestSessionForCapture(page, accountId);
+          if (!recovered.ok) {
+            settle(
+              captureFailure(
+                new Error(
+                  `Header capture failed for ${accountId}: chat input never appeared and guest recovery failed (${recovered.reason})`,
+                ),
+              ),
+            );
+            return;
+          }
+          await sleep(Math.min(1500, Math.max(50, Math.floor(timeoutMs / 6))));
+          retriggerRequested = true;
+          wakeTrigger();
+          return;
+        }
         console.warn(
           `⏱️  [Playwright] Chat input never appeared for ${accountId} (attempt ${attempt}); reloading`,
         );

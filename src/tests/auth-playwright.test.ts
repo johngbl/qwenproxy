@@ -790,6 +790,21 @@ test("getStealthScript skips Aliyun captcha and punish frame URLs to avoid FeiLi
   assert.equal(script.includes("_____tmd_____"), true);
 });
 
+test("recoverGuestSessionForCapture fails with a named reason when no credentials are stored", async () => {
+  const { recoverGuestSessionForCapture } = await import("../services/playwright.ts");
+  const accountId = "test-guest-no-creds";
+  const page = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    goto: async () => undefined,
+    evaluate: async () => false,
+  } as any;
+
+  const result = await recoverGuestSessionForCapture(page, accountId);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no stored credentials/);
+});
+
 test("captureQwenHeaders diagnoses a failing /api/v2/chats/new instead of timing out blind", async () => {
   const { captureQwenHeaders } = await import("../services/playwright.ts");
 
@@ -1258,4 +1273,19 @@ test("getStealthScript skips Aliyun captcha and punish frame URLs to avoid FeiLi
   assert.equal(script.includes("captcha-open"), true);
   assert.equal(script.includes("aliyuncs"), true);
   assert.equal(script.includes("_____tmd_____"), true);
+});
+
+test("recoverGuestSessionForCapture fails with a named reason when no credentials are stored", async () => {
+  const { recoverGuestSessionForCapture } = await import("../services/playwright.ts");
+  const accountId = "test-guest-no-creds";
+  const page = {
+    isClosed: () => false,
+    url: () => "https://chat.qwen.ai/",
+    goto: async () => undefined,
+    evaluate: async () => false,
+  } as any;
+
+  const result = await recoverGuestSessionForCapture(page, accountId);
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no stored credentials/);
 });
