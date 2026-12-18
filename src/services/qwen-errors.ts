@@ -11,6 +11,36 @@ import {
  * rotates to another account instead of failing with a terminal 500 that the
  * client has to retry manually (which looks like an infinite hang).
  */
+/**
+ * Infer a client-actionable HTTP status (400/404/429) from an
+ * OpenAI-shaped upstream error object, e.g.
+ * {"error":{"code":"invalid_parameter","status":400}}. Anything else
+ * falls back (502 by default). Ported from jul-ienfr/qwenproxy cedcd19.
+ */
+export function statusFromOpenAIError(error: unknown, fallbackStatus = 502): number {
+  const pick = (v: number) => v === 400 || v === 404 || v === 429;
+  const record =
+    typeof error === "object" && error !== null
+      ? (error as Record<string, unknown>)
+      : null;
+  if (record) {
+    const raw = record.status;
+    if (typeof raw === "number" && Number.isInteger(raw) && pick(raw)) return raw;
+    const code = [record.code, record.type].find(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    );
+    if (code) {
+      const normalized = code.toLowerCase();
+      if (/(^|[^a-z])rate[_ -]?limit|quota/.test(normalized)) return 429;
+      if (/(^|[^a-z])not[_ -]?found/.test(normalized)) return 404;
+      if (/invalid|bad[_ -]?request|unsupported/.test(normalized)) return 400;
+    }
+    const param = record.param;
+    if (typeof param === "string" && /model/.test(param.toLowerCase())) return 404;
+  }
+  return pick(fallbackStatus) ? fallbackStatus : 502;
+}
+
 export function isRetryableFetchErrorMessage(message: string): boolean {
   return (
     message.includes("fetch failed") ||

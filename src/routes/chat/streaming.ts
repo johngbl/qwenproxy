@@ -195,7 +195,18 @@ function hasSseProtocolStart(buffer: string): boolean {
 function throwParsedUpstreamError(
   error: NonNullable<ReturnType<typeof parseQwenErrorPayload>>,
 ): never {
-  throwFromSseUpstreamError(error.code, error.details);
+  try {
+    throwFromSseUpstreamError(error.code, error.details);
+  } catch (thrown) {
+    // A pre-stream payload may carry a client-actionable status (400/404/429
+    // inferred from the error object). Attach it as a hint so the outer
+    // classifier honors it instead of flattening to 502.
+    if (error.status === 400 || error.status === 404 || error.status === 429) {
+      (thrown as { upstreamStatus?: number }).upstreamStatus = error.status;
+      (thrown as { upstreamCode?: string }).upstreamCode = error.code;
+    }
+    throw thrown;
+  }
 }
 
 export interface AssistantCompleteEvent {

@@ -10,6 +10,7 @@ import {
   ServiceUnavailable,
   ClientAbortedError,
   UpstreamAccessDeniedError,
+  NotFoundError,
 } from "../core/errors.js";
 import {
   QwenNetworkError,
@@ -73,6 +74,22 @@ export function classifyError(err: unknown): QwenProxyError {
       upstreamCode === "rate_limit_exceeded" ||
       message.includes("quota") ||
       message.includes("upper limit for today");
+
+    // Embedded-status hint from the error parser (400/404 carried by an
+    // OpenAI-shaped payload over a 200 transport): honor it so a
+    // satisfiable client error is not flattened into a generic 502.
+    const statusHint = (err as { upstreamStatus?: unknown }).upstreamStatus;
+    if (statusHint === 400 || statusHint === 404) {
+      const hinted =
+        statusHint === 400
+          ? new ValidationError(err.message)
+          : new NotFoundError(err.message);
+      const codeHint = (err as { upstreamCode?: unknown }).upstreamCode;
+      if (typeof codeHint === "string" && codeHint.length > 0) {
+        (hinted as { code: string }).code = codeHint;
+      }
+      return hinted;
+    }
 
     return isActualRateLimit
       ? new UpstreamRateLimit(err.message)
@@ -138,6 +155,10 @@ export function classifyError(err: unknown): QwenProxyError {
           ? err
           : "Unknown upstream error";
     switch (statusHint) {
+      case 400:
+        return new ValidationError(message);
+      case 404:
+        return new NotFoundError(message);
       case 429:
         return new UpstreamRateLimit(message);
       case 502:

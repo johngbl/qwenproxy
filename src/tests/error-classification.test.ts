@@ -17,7 +17,9 @@ import {
   WafChallengeError,
   QwenUpstreamError,
   RetryableQwenStreamError,
+  statusFromOpenAIError,
 } from "../services/qwen-errors.ts";
+import { parseQwenErrorPayload } from "../routes/chat/errors.ts";
 import {
   computeDynamicIdleTimeout,
   isBrowserUnauthorizedPayload,
@@ -276,4 +278,34 @@ test("E: structured WAF 401 is not treated as expired authentication", () => {
     true,
     "an unstructured 401 must retain the existing auth-refresh behavior",
   );
+});
+
+// Embedded status (jul-ienfr cedcd19): an OpenAI-shaped payload error over a
+// 200 transport must keep its client-actionable 400/404 instead of 502.
+test("F: statusFromOpenAIError infers 400/404/429 from payload shapes", () => {
+  assert.equal(statusFromOpenAIError({ status: 400, code: "invalid_parameter" }), 400);
+  assert.equal(statusFromOpenAIError({ code: "model_not_found" }), 404);
+  assert.equal(statusFromOpenAIError({ type: "rate_limit_exceeded" }), 429);
+  assert.equal(statusFromOpenAIError({ code: "something_else" }), 502);
+  assert.equal(statusFromOpenAIError(null), 502);
+  assert.equal(statusFromOpenAIError({ status: 500 }), 502, "non-actionable statuses fall back");
+});
+
+test("F: parseQwenErrorPayload preserves embedded 400 and classifier honors the hint", () => {
+  const parsed = parseQwenErrorPayload(
+    JSON.stringify({ error: { code: "invalid_parameter", status: 400, message: "bad tier" } }),
+  );
+  assert.ok(parsed);
+  assert.equal(parsed!.status, 400);
+
+  const err = new RetryableQwenStreamError("Qwen retryable upstream error: invalid_parameter: bad tier", 0);
+  (err as any).upstreamStatus = 400;
+  (err as any).upstreamCode = "invalid_parameter";
+  const classified = classifyError(err);
+  assert.equal(classified.statusCode, 400, `expected 400, got ${classified.statusCode}`);
+
+  const nf = parseQwenErrorPayload(
+    JSON.stringify({ error: { code: "Not_Found", message: "model gone" } }),
+  );
+  assert.equal(nf!.status, 404);
 });

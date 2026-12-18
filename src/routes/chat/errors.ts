@@ -1,3 +1,5 @@
+import { statusFromOpenAIError } from "../../services/qwen-errors.ts";
+
 /**
  * Parse a non-SSE upstream body that may contain a Qwen error payload.
  * Returns null when the body is not a recognized error document.
@@ -51,7 +53,11 @@ export function parseQwenErrorPayload(
           ? ` Wait about ${payload.data.num} hour(s) before trying again.`
           : "";
       const status =
-        code === "RateLimited" ? 429 : code === "Not_Found" ? 404 : 502;
+        code === "RateLimited"
+          ? 429
+          : code === "Not_Found"
+            ? 404
+            : statusFromOpenAIError(payload.error, 502);
       return {
         code,
         details,
@@ -73,7 +79,7 @@ export function parseQwenErrorPayload(
         code,
         details,
         message: `Qwen upstream error: ${code}: ${details}`,
-        status: 502,
+        status: statusFromOpenAIError(error, 502),
       };
     }
   } catch {
