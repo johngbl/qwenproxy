@@ -481,3 +481,70 @@ test("processImagesForQwen uploads OpenAI input_audio parts", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("detectFileType prefers the client-declared MIME over a generic filename", async () => {
+  const originalFetch = globalThis.fetch;
+  const seenBodies: any[] = [];
+  globalThis.fetch = async (input: any, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/api/v2/files/getstsToken")) {
+      seenBodies.push(JSON.parse(String(init?.body || "{}")));
+      return new Response(
+        JSON.stringify({
+          success: true,
+          request_id: "req-1",
+          data: {
+            access_key_id: "ak",
+            access_key_secret: "sk",
+            security_token: "token",
+            file_url: "https://oss.example/voice?signature=123",
+            file_path: "uploads/voice",
+            file_id: "voice-1",
+            bucketname: "bucket",
+            region: "oss-region",
+            endpoint: "oss.example",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  try {
+    // Extensionless filename + declared audio MIME: the old extension-only
+    // detection classified this as an octet-stream document.
+    const result = await processImagesForQwen(
+      [
+        {
+          type: "file",
+          mime: "audio/mpeg",
+          url: `data:audio/mpeg;base64,${Buffer.from("fake-mp3").toString("base64")}`,
+          filename: "recording",
+        },
+      ],
+      { cookie: "token=mock", "user-agent": "mock", "bx-v": "2.5.36" },
+      "account-a",
+    );
+    assert.strictEqual(result.files.length, 1);
+    assert.strictEqual(result.files[0].file_type, "audio/mpeg");
+    assert.strictEqual(result.files[0].file_class, "audio");
+    assert.strictEqual(seenBodies[0].filetype, "audio");
+
+    // Filename extension still wins when no MIME hint matches the map.
+    const byName = await processImagesForQwen(
+      [
+        {
+          type: "file",
+          url: `data:application/octet-stream;base64,${Buffer.from("doc").toString("base64")}`,
+          filename: "report.pdf",
+        },
+      ],
+      { cookie: "token=mock", "user-agent": "mock", "bx-v": "2.5.36" },
+      "account-a",
+    );
+    assert.strictEqual(byName.files[0].file_type, "application/pdf");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

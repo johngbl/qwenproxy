@@ -246,7 +246,17 @@ function getFileExtension(filename: string): string {
   return filename.split(".").pop()?.toLowerCase() || "";
 }
 
-function detectFileType(filename: string): FileTypeInfo {
+function detectFileType(filename: string, mimeHint?: string): FileTypeInfo {
+  // MIME declared by the client wins over the filename extension when the
+  // name is generic/extensionless (browser blobs, voice notes, data URLs) —
+  // the extension alone misclassifies those as octet-stream documents.
+  if (mimeHint) {
+    const normalized = mimeHint.split(";")[0].trim().toLowerCase();
+    const byMime = Object.values(FILE_TYPE_MAP).find(
+      (typeInfo) => typeInfo.mime === normalized,
+    );
+    if (byMime) return byMime;
+  }
   return FILE_TYPE_MAP[getFileExtension(filename)] || DEFAULT_FILE_TYPE_INFO;
 }
 
@@ -506,6 +516,7 @@ async function uploadToOSS(
   fileBuffer: ArrayBuffer | Buffer,
   stsData: STSResponse["data"],
   filename: string,
+  contentTypeHint?: string,
 ): Promise<string> {
   if (isAuthMockEnabled()) {
     return stsData.file_url.split("?")[0];
@@ -541,7 +552,7 @@ async function uploadToOSS(
   const buffer = Buffer.isBuffer(fileBuffer)
     ? fileBuffer
     : Buffer.from(fileBuffer);
-  const contentType = detectFileType(filename).mime;
+  const contentType = detectFileType(filename, contentTypeHint).mime;
 
   await uploadBufferToOssClient(client, file_path, buffer, contentType);
 
@@ -613,8 +624,9 @@ export async function uploadFile(c: Context) {
       );
     }
 
-    // Determine Qwen filetype for STS token
-    const qwenFileType = detectFileType(file.name).qwenFileType;
+    // Determine Qwen filetype for STS token (client MIME wins over a
+    // generic/extensionless filename).
+    const qwenFileType = detectFileType(file.name, fileType).qwenFileType;
 
     const stsData = await getSTSToken(
       file.name,
@@ -623,7 +635,7 @@ export async function uploadFile(c: Context) {
       headers,
     );
     const fileBuffer = await file.arrayBuffer();
-    const fileUrl = await uploadToOSS(fileBuffer, stsData, file.name);
+    const fileUrl = await uploadToOSS(fileBuffer, stsData, file.name, fileType);
 
     return c.json({
       url: fileUrl,
@@ -846,6 +858,7 @@ export async function processImagesForQwen(
       let fileSize = 0;
       let fileId = "";
       let retainedBuffer: Buffer | null = null;
+      let mimeHint = filePart?.mime || part.mime || "";
 
       if (mediaUrl.startsWith("http://") || mediaUrl.startsWith("https://")) {
         try {
@@ -853,7 +866,8 @@ export async function processImagesForQwen(
           filename = providedFilename || remoteMedia.filename;
           fileSize = remoteMedia.buffer.length;
           retainedBuffer = remoteMedia.buffer;
-          const typeInfo = detectFileType(filename);
+          if (!mimeHint) mimeHint = remoteMedia.mime;
+          const typeInfo = detectFileType(filename, mimeHint);
           const stsData = await getSTSToken(
             filename,
             fileSize,
@@ -861,7 +875,7 @@ export async function processImagesForQwen(
             headers,
             accountId,
           );
-          fileUrl = await uploadToOSS(remoteMedia.buffer, stsData, filename);
+          fileUrl = await uploadToOSS(remoteMedia.buffer, stsData, filename, mimeHint);
           fileId = stsData.file_id;
         } catch (err: any) {
           if (err instanceof UnsafeRemoteUrlError) {
@@ -905,7 +919,8 @@ export async function processImagesForQwen(
             providedFilename ||
             `${isVideoData ? "video" : isAudioData ? "audio" : "file"}_${Date.now()}.${detectedExt}`;
           fileSize = buffer.length;
-          const typeInfo = detectFileType(filename);
+          if (!mimeHint) mimeHint = dataMime;
+          const typeInfo = detectFileType(filename, mimeHint);
           const stsData = await getSTSToken(
             filename,
             fileSize,
@@ -913,7 +928,7 @@ export async function processImagesForQwen(
             headers,
             accountId,
           );
-          fileUrl = await uploadToOSS(buffer, stsData, filename);
+          fileUrl = await uploadToOSS(buffer, stsData, filename, mimeHint);
           fileId = stsData.file_id;
         } catch (err: any) {
           console.error("❌ [Upload] Failed to upload media:", err.message);
@@ -922,7 +937,7 @@ export async function processImagesForQwen(
       }
 
       if (fileUrl) {
-        const typeInfo = detectFileType(filename);
+        const typeInfo = detectFileType(filename, mimeHint);
         const entry: QwenFileEntry = {
           type: typeInfo.showType,
           file: {
